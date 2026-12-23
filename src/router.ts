@@ -307,9 +307,10 @@ export class InteractionRouter {
       busy: 'Hall is still working on other requests. Please try again in a moment.',
       rate_limited: 'Please wait a little before using Hall again.',
       access_denied: 'The Hall connection was refused. Let the dvc.labs team know so they can check the setup.',
+      limit: 'Hall has reached its usage limit for now. Please try again later.',
       unavailable: 'Hall could not complete this request. Please try again shortly.',
     }[error.kind];
-    if (error.kind === 'access_denied' || error.kind === 'unavailable') {
+    if (error.kind === 'access_denied' || error.kind === 'limit' || error.kind === 'unavailable') {
       this.deps.logger.write('warn', 'hall_request_failed', { outcome: error.kind, status: error.status, reference: error.reference });
     }
     return message + (error.reference ? `\nReference: ${error.reference}` : '');
