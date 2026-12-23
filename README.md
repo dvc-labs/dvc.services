@@ -3,7 +3,7 @@
 The Discord service bot for **dvc.labs** — a home for dvc. projects, experiments, and a look behind the scenes.
 
 [![CI](https://github.com/dvc-labs/dvc.services/actions/workflows/ci.yml/badge.svg)](https://github.com/dvc-labs/dvc.services/actions/workflows/ci.yml)
-![Version](https://img.shields.io/badge/version-0.2.6-26bcc5)
+![Version](https://img.shields.io/badge/version-0.3.0-26bcc5)
 ![Node.js](https://img.shields.io/badge/Node.js-24_LTS-26bcc5)
 [![MIT](https://img.shields.io/badge/license-MIT-26bcc5)](LICENSE)
 
@@ -59,6 +59,8 @@ Keep the state directory private, back up the whole directory with the bot stopp
 ## Hall setup and privacy
 
 Set `WORKER_URL` and `HALLAI_API_KEY` for the Hall Worker in the bot's **runtime** environment. The Worker keeps its `OPENAI_API_KEY`; dvc.services only needs the matching Discord integration secret. Both settings are needed for `/ask`. Leave both empty to disable Hall while keeping the rest of the bot available. A missing half of the configuration produces an operator warning without revealing credentials.
+
+`/ask` always asks for **GPT-6 Luna** (`model: gpt-6-luna`), even though the Hall website also offers GPT-6.2 Sol. The card footer shows the model, input and output tokens and Hall's estimated cost at OpenAI's standard prices, for example `GPT-6 Luna • 1.2k in · 340 out · ~$0.00029`. Long-term memory and file attachments are website features; `/ask` uses only Hall's short conversation context per member, channel and reply mode. Hall has no separate moderation model by default, so the card no longer says "Safety checked"; replies withheld by Hall's optional classifier are marked as such. When Hall's OpenAI project reaches its spend limit, `/ask` says so instead of a generic error.
 
 If you no longer have the card, use `/ask reset:true private:true` to clear private context or `/ask reset:true` to clear public context. Omit the prompt. The bot confirms privately and sends no new question. Include a prompt alongside `reset:true` to start a new conversation. Existing Discord messages remain visible to their original audience.
 

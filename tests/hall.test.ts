@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { MessageFlags } from 'discord.js';
 import { HallClient, type HallReply, type HallScope } from '../src/hall.js';
-import { hallCards, hallForgetId } from '../src/hall-ui.js';
+import { hallCards, hallForgetId, usageText } from '../src/hall-ui.js';
 import { hasEnabledButton } from '../src/policy.js';
 import { messageText } from './helpers.js';
 
@@ -30,7 +30,7 @@ test('Hall receives authenticated requests with the correct scope, a fresh reque
   assert.deepEqual(requests[0]!.body, identity);
   const { request_id, ...body } = requests[1]!.body;
   assert.match(request_id!, /^[a-f\d-]{36}$/);
-  assert.deepEqual(body, { ...identity, prompt: 'What is dvc.labs?' });
+  assert.deepEqual(body, { ...identity, prompt: 'What is dvc.labs?', model: 'gpt-6-luna' });
 });
 
 test('failed requests do not retry or expose upstream body text, and only accept UUID references', async () => {
@@ -112,7 +112,7 @@ test('V2 responses show the escaped question and answer, retain source links, an
   assert.ok(!text.includes('https://example.invalid/'));
   assert.ok(!text.includes('<@123456789012345678>'));
   assert.ok(text.includes(source));
-  assert.match(text, /Web search used.*Fresh context.*Safety checked/);
+  assert.match(text, /Web search used.*Fresh context/); assert.doesNotMatch(text, /Safety checked/);
 });
 
 test('long responses retain the full question, Unicode, complete links and fenced code on continuation cards', () => {
@@ -143,4 +143,36 @@ test('a citation larger than a V2 card is displayed as inert text without a part
   const text = pages.map(messageText).join('\n');
   assert.ok(!text.includes('https://example.com/'));
   assert.match(text, /Ending\./);
+});
+
+test('/ask pins GPT-6 Luna and shows the model, tokens and estimated cost from Hall 3.1+', async () => {
+  const client = new HallClient('https://hall.example', 'test', async () => Response.json({
+    reply: 'Answer.', memory: 'session', model: 'gpt-6-luna',
+    usage: { input_tokens: 1234, cached_tokens: 0, output_tokens: 340, reasoning_tokens: 0, searches: 0, cost_usd: 0.0002934 },
+  }));
+  const answer = await client.ask(scope, 'a question', false);
+  assert.deepEqual({ model: answer.model, usage: answer.usage }, { model: 'gpt-6-luna', usage: { inputTokens: 1234, outputTokens: 340, costUsd: 0.0002934 } });
+  const text = messageText(hallCards('a question', answer, '', scope.userId, false)[0]!);
+  assert.match(text, /hallAI • GPT-6 Luna • 1\.2k in · 340 out · ~\$0\.00029/);
+  // Older Workers without usage, malformed usage and unknown model IDs degrade quietly.
+  for (const extra of [{}, { usage: { input_tokens: -1, output_tokens: 'x' } }, { model: '<@123>' }]) {
+    const old = new HallClient('https://hall.example', 'test', async () => Response.json({ reply: 'Hi', memory: 'session', ...extra }));
+    const reply = await old.ask(scope, 'q', false);
+    assert.equal(reply.usage, undefined);
+    assert.doesNotMatch(messageText(hallCards('q', reply, '', scope.userId, false)[0]!), / in · |<@123>/);
+  }
+});
+
+test('usage text matches the Hall website format', () => {
+  assert.equal(usageText({ inputTokens: 999, outputTokens: 12_400, costUsd: 0.0123 }), '999 in · 12k out · ~$0.012');
+  assert.equal(usageText({ inputTokens: 10, outputTokens: 2, costUsd: 0.00000002 }), '10 in · 2 out · <$0.0001');
+  assert.equal(usageText({ inputTokens: 10, outputTokens: 2, costUsd: null }), '10 in · 2 out');
+});
+
+test('a spent OpenAI budget and withheld replies get their own wording', async () => {
+  const client = new HallClient('https://hall.example', 'test', async () => Response.json(
+    { error: { code: 'provider_quota', message: 'private' }, request_id: 'c793e738-2088-4b35-89fb-535c8818edfe' }, { status: 503 }));
+  await assert.rejects(client.ask(scope, 'q', false), { name: 'HallError', kind: 'limit', status: 503 });
+  const withheld = messageText(hallCards('q', { ...hallReply, safety: 'redirected' }, '', scope.userId, false)[0]!);
+  assert.match(withheld, /Withheld by safety filter/);
 });

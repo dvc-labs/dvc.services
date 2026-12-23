@@ -1,5 +1,5 @@
 import { ButtonBuilder, ButtonStyle } from 'discord.js';
-import { MAX_HALL_PROMPT, type HallReply } from './hall.js';
+import { MAX_HALL_PROMPT, modelLabel, type HallReply, type HallUsage } from './hall.js';
 import { brandedTitle, card, displayText } from './ui.js';
 
 const PAGE_SIZE = 2_400;
@@ -89,6 +89,16 @@ function answerPages(text: string, firstSize: number): string[] {
   return pages;
 }
 
+const shortCount = (n: number) => n < 1_000 ? String(n) : n < 999_500 ? `${(n / 1_000).toFixed(n < 9_950 ? 1 : 0)}k` : `${(n / 1_000_000).toFixed(1)}M`;
+
+// Same compact format as the Hall website: "1.2k in · 340 out · ~$0.00029".
+export function usageText(usage: HallUsage): string {
+  const cost = usage.costUsd;
+  const price = cost === null ? '' : cost === 0 ? ' · ~$0' : cost < 0.0001 ? ' · <$0.0001'
+    : ` · ~$${cost < 0.01 ? cost.toPrecision(2) : cost.toFixed(3)}`;
+  return `${shortCount(usage.inputTokens)} in · ${shortCount(usage.outputTokens)} out${price}`;
+}
+
 export function hallCards(prompt: string, answer: HallReply, emoji: string, ownerId: string, privateReply: boolean) {
   const question = displayText(prompt, MAX_HALL_PROMPT);
   const reply = answer.reply.trim()
@@ -97,9 +107,10 @@ export function hallCards(prompt: string, answer: HallReply, emoji: string, owne
     .replace(/(^|\s)@(everyone|here)\b/g, '$1@\u200b$2') || 'No displayable text was returned.';
   const body = reply + (answer.truncated ? '\n\n*Hall reached its reply limit. Ask a follow-up to continue.*' : '');
   const pages = answerPages(body, PAGE_SIZE - question.length);
-  const status = ['hallAI', answer.webSearch && 'Web search used', answer.contextFresh && 'Fresh context',
-    answer.safety === 'checked' && 'Safety checked', answer.safety === 'redirected' && 'Safer direction',
-    answer.safety === 'support' && 'Support'].filter(Boolean).join(' • ');
+  // Hall only moderates when its optional classifier is on, so "checked" is not shown as a guarantee.
+  const status = ['hallAI', modelLabel(answer.model), answer.usage && usageText(answer.usage),
+    answer.webSearch && 'Web search used', answer.contextFresh && 'Fresh context',
+    answer.safety === 'redirected' && 'Withheld by safety filter', answer.safety === 'support' && 'Support'].filter(Boolean).join(' • ');
   return pages.map((page, index) => card(brandedTitle(index ? 'hallAI · continued' : 'hallAI', emoji), '', [
     ...(index ? [] : [{ name: 'Your question', value: question }]),
     { name: index ? 'Answer continued' : 'Answer', value: page },
