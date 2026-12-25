@@ -117,9 +117,21 @@ export function assertSafeMemberRole(role: {
   if (elevatedPermissions.some(permission => role.permissions.has(permission))) {
     throw new SetupError(`The ${label} role must not grant administrative or moderation permissions.`);
   }
+  // Not staff powers, but nothing a fresh account should get from one click: private server data.
   if (role.permissions.has(PermissionFlagsBits.ViewGuildInsights)) {
     throw new SetupError(`Remove View Server Insights from the ${label} role before using it for self-service role assignment.`);
   }
+  if (role.permissions.has(PermissionFlagsBits.ViewCreatorMonetizationAnalytics)) {
+    throw new SetupError(`Remove View Creator Monetization Analytics from the ${label} role before using it for self-service role assignment.`);
+  }
+}
+
+// A server-wide ping is a warning, not a startup failure: Discord's default role permissions include it,
+// so refusing it would park the bot on many existing servers at upgrade time.
+export function memberRoleWarning(role: { permissions: PermissionsBitField }, label: string): string | undefined {
+  return role.permissions.has(PermissionFlagsBits.MentionEveryone)
+    ? `Remove Mention @everyone, @here, and All Roles from the ${label} role: everyone who receives it can ping the whole server.`
+    : undefined;
 }
 
 // Bounded and lazy-expiring: no per-user timers or unbounded member cache.
@@ -138,5 +150,10 @@ export class Cooldown {
     if (this.entries.size >= 5_000) this.entries.delete(this.entries.keys().next().value!);
     this.entries.set(key, now + this.durationMs);
     return true;
+  }
+
+  // Gives back a cooldown that was taken for something that never happened. Deleting keeps the expiry order.
+  forget(key: string): void {
+    this.entries.delete(key);
   }
 }

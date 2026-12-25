@@ -17,6 +17,8 @@ interface CardOptions {
 }
 
 export const NO_MENTIONS = { parse: [] as never[], repliedUser: false };
+// Every card ends with a subtext line that starts like this.
+export const FOOTER_PREFIX = '-# dvc.services';
 
 export function displayText(value: string, limit = 300): string {
   // Disable both formatting and linkification of member-controlled text. Authored links
@@ -78,7 +80,7 @@ export function card(title: string, description = '', fields: readonly CardField
     container.addActionRowComponents(new ActionRowBuilder<ButtonBuilder>().addComponents(options.buttons));
   }
   container.addTextDisplayComponents(new TextDisplayBuilder()
-    .setContent(('-# dvc.services • v' + VERSION + (options.footer ? ' • ' + options.footer : '')).slice(0, 250)));
+    .setContent((FOOTER_PREFIX + ' • v' + VERSION + (options.footer ? ' • ' + options.footer : '')).slice(0, 250)));
   return { flags: MessageFlags.IsComponentsV2 as const, components: [container], allowedMentions: NO_MENTIONS };
 }
 

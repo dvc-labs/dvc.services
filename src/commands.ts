@@ -17,16 +17,25 @@ export const commands = [
   new SlashCommandBuilder().setName('cherrycreek').setDescription('Request access to the Cherry Creek Java server.'),
 ];
 
-export async function syncCommands(guild: Guild): Promise<boolean> {
-  const existing = await guild.commands.fetch();
+// Returns the names of commands that were added, changed, or removed; empty when Discord already had them all.
+export async function syncCommands(guild: Guild): Promise<string[]> {
   const desired = commands.map(command => command.toJSON());
-  // discord.js compares received camelCase options with API snake_case definitions,
-  // including nested options, defaults, and localisations. Keep option order meaningful.
-  // Builder JSON is supported at runtime; its types also allow explicit undefined fields.
-  if (existing.size === desired.length
-    && desired.every(definition => existing.some(command => command.equals({
+  const unmatched = (await guild.commands.fetch()).clone();
+  const changed = new Set<string>();
+  for (const definition of desired) {
+    // discord.js compares received camelCase options with API snake_case definitions,
+    // including nested options, defaults, and localisations. Keep option order meaningful.
+    // Builder JSON is supported at runtime; its types also allow explicit undefined fields.
+    // Discord may fill contexts and integration types with its own defaults; only compare them when we set them.
+    const key = unmatched.findKey(command => command.equals({
       ...definition, nsfw: definition.nsfw ?? false,
-    } as ApplicationCommandData, true)))) return false;
-  await guild.commands.set(desired);
-  return true;
+      contexts: definition.contexts ?? command.contexts,
+      integration_types: definition.integration_types ?? command.integrationTypes,
+    } as ApplicationCommandData, true));
+    if (key === undefined) changed.add(definition.name);
+    else unmatched.delete(key);
+  }
+  for (const command of unmatched.values()) changed.add(command.name);
+  if (changed.size) await guild.commands.set(desired);
+  return [...changed];
 }

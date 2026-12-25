@@ -3,13 +3,13 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import test from 'node:test';
 import { GatewayIntentBits, IntentsBitField, MessageFlags, Partials, PermissionFlagsBits, PermissionsBitField } from 'discord.js';
-import { REQUIRED_GATEWAY_INTENTS, clientOptions, intentFailureHint } from '../src/client-options.js';
+import { REQUIRED_GATEWAY_INTENTS, clientOptions, gatewayFailureHint } from '../src/client-options.js';
 import { commands } from '../src/commands.js';
-import { loadConfig } from '../src/config.js';
-import { errorSummary } from '../src/logger.js';
-import { assertSafeMemberRole, Cooldown, hasEnabledButton, isTrustedVerificationButton, VERIFY_CUSTOM_ID } from '../src/policy.js';
+import { loadConfig, parseHealthHost, parsePort } from '../src/config.js';
+import { errorFrames, errorSummary } from '../src/logger.js';
+import { assertSafeMemberRole, memberRoleWarning, Cooldown, hasEnabledButton, isTrustedVerificationButton, VERIFY_CUSTOM_ID } from '../src/policy.js';
 import { verificationPanel } from '../src/ui.js';
-import { BRAND_COLOR, CHERRY_CREEK_EMOJI, VERSION } from '../src/version.js';
+import { BRAND_COLOR, CHERRY_CREEK_EMOJI, SUPPORTED_NODE_MAJOR, VERSION } from '../src/version.js';
 import { TEST_MINECRAFT_CHANNEL_ID as minecraft, TEST_MOD_CHANNEL_ID as mod } from './helpers.js';
 
 export function environment(): NodeJS.ProcessEnv {
@@ -29,8 +29,39 @@ test('configuration preserves snowflakes as exact strings and applies defaults',
   assert.equal(config.guildId, '111111111111111111');
   assert.equal(config.port, 8080);
   assert.equal(config.logLevel, 'info');
+  assert.equal(config.logFormat, 'json');
+  assert.equal(config.healthHost, '0.0.0.0');
+  assert.equal('approvalRetentionDays' in config, false);
   assert.equal(config.verificationMessageId, undefined);
   assert.ok(Object.isFrozen(config));
+});
+
+test('LOG_FORMAT, HEALTH_HOST, and APPROVAL_RETENTION_DAYS are validated and never fall back silently', () => {
+  assert.equal(loadConfig({ ...environment(), LOG_FORMAT: ' pretty ' }).logFormat, 'pretty');
+  assert.equal(loadConfig({ ...environment(), LOG_FORMAT: '' }).logFormat, 'json');
+  assert.throws(() => loadConfig({ ...environment(), LOG_FORMAT: 'text' }), { name: 'SetupError', message: /LOG_FORMAT/ });
+  for (const host of ['127.0.0.1', '::', '::1', '10.0.0.5']) {
+    assert.equal(loadConfig({ ...environment(), HEALTH_HOST: ` ${host} ` }).healthHost, host);
+  }
+  for (const host of ['localhost', '0.0.0.0:8080', 'http://127.0.0.1', '256.0.0.1']) {
+    assert.throws(() => loadConfig({ ...environment(), HEALTH_HOST: host }), { name: 'SetupError', message: /HEALTH_HOST/ });
+  }
+  assert.equal(loadConfig({ ...environment(), APPROVAL_RETENTION_DAYS: ' 90 ' }).approvalRetentionDays, 90);
+  assert.equal(loadConfig({ ...environment(), APPROVAL_RETENTION_DAYS: ' ' }).approvalRetentionDays, undefined);
+  for (const days of ['0', '-1', '1.5', '1e3', 'ninety', '36501']) {
+    assert.throws(() => loadConfig({ ...environment(), APPROVAL_RETENTION_DAYS: days }),
+      { name: 'SetupError', message: /APPROVAL_RETENTION_DAYS/ });
+  }
+});
+
+test('the healthcheck parses PORT and HEALTH_HOST exactly like the bot', () => {
+  // A whitespace-only PORT used to make the probe check port 0 while the bot listened on 8080.
+  assert.equal(parsePort({ PORT: '   ' }), 8080);
+  assert.equal(parsePort({ PORT: ' 3000 ' }), 3000);
+  assert.equal(parsePort({}), 8080);
+  assert.throws(() => parsePort({ PORT: '0' }), { name: 'SetupError' });
+  assert.equal(parseHealthHost({}), '0.0.0.0');
+  assert.throws(() => parseHealthHost({ HEALTH_HOST: 'example.com' }), { name: 'SetupError' });
 });
 
 test('Cherry Creek accepts a separate pair of configured channels and rejects half-configured or overlapping destinations', () => {
@@ -89,7 +120,9 @@ test('verification never awards an integration, everyone, or staff role', () => 
 });
 
 test('self-service Bulletin roles get the same safety checks and name themselves in the error', () => {
-  const role = { id: 'bulletin', managed: false, permissions: new PermissionsBitField(PermissionFlagsBits.MentionEveryone) };
+  // Mention Everyone only warns (memberRoleWarning); this baseline uses an ordinary permission so the checks of
+  // assertSafeMemberRole itself are isolated.
+  const role = { id: 'bulletin', managed: false, permissions: new PermissionsBitField(PermissionFlagsBits.EmbedLinks) };
   assert.doesNotThrow(() => assertSafeMemberRole(role, 'guild', 'Bulletin'));
   assert.throws(() => assertSafeMemberRole({ ...role, id: 'guild' }, 'guild', 'Bulletin'), { message: /^The Bulletin role must be a normal member role/ });
   assert.throws(() => assertSafeMemberRole({ ...role, managed: true }, 'guild', 'Bulletin'), { name: 'SetupError' });
@@ -126,6 +159,20 @@ test('the optional Hall connection accepts an HTTPS origin and rejects credentia
   }
 });
 
+test('roles handed out on a click cannot read server insights or monetisation data, and a ping-everyone role only warns', () => {
+  const role = (permission: bigint) => ({ id: 'members', managed: false,
+    permissions: new PermissionsBitField([PermissionFlagsBits.ViewChannel, permission]) });
+  // Discord's historical default member set includes Mention Everyone: refusing it would park the bot at upgrade time.
+  assert.doesNotThrow(() => assertSafeMemberRole({ ...role(0n), permissions: new PermissionsBitField(PermissionsBitField.Default) }, 'guild'));
+  assert.match(memberRoleWarning(role(PermissionFlagsBits.MentionEveryone), 'Minecrafter')!,
+    /^Remove Mention @everyone, @here, and All Roles from the Minecrafter role/);
+  assert.equal(memberRoleWarning(role(PermissionFlagsBits.SendMessages), 'verification'), undefined);
+  assert.throws(() => assertSafeMemberRole(role(PermissionFlagsBits.ViewGuildInsights), 'guild'),
+    { name: 'SetupError', message: /View Server Insights/ });
+  assert.throws(() => assertSafeMemberRole(role(PermissionFlagsBits.ViewCreatorMonetizationAnalytics), 'guild', 'Bulletin'),
+    { name: 'SetupError', message: /^Remove View Creator Monetization Analytics from the Bulletin role/ });
+});
+
 for (const name of ['PinMessages', 'BypassSlowmode'] as const) {
   test(`verification rejects ${name} without ManageMessages`, () => {
     const permissions = new PermissionsBitField([
@@ -150,6 +197,21 @@ test('cooldowns are per member and expire', () => {
   assert.equal(cooldown.take('a'), true);
 });
 
+test('a forgotten cooldown can be taken again at once, and only for that member', () => {
+  let now = 1;
+  const cooldown = new Cooldown(5_000, () => now);
+  assert.equal(cooldown.take('a'), true);
+  assert.equal(cooldown.take('b'), true);
+  cooldown.forget('a');
+  cooldown.forget('unknown');
+  assert.equal(cooldown.take('a'), true);
+  assert.equal(cooldown.take('a'), false);
+  assert.equal(cooldown.take('b'), false);
+  // Expiry still prunes in order after a forget.
+  now += 5_000;
+  assert.equal(cooldown.take('b'), true);
+});
+
 test('panel command requires Manage Server by default', () => {
   const definitions = commands.map(command => command.toJSON());
   assert.equal(definitions.find(command => command.name === 'verification')!.default_member_permissions,
@@ -163,7 +225,10 @@ test('branding, persistent button ID, and package version remain consistent', ()
   assert.equal(panel.flags, MessageFlags.IsComponentsV2);
   assert.equal(BRAND_COLOR, 0x26bcc5);
   assert.equal(hasEnabledButton(panel.components.map(component => component.toJSON()), VERIFY_CUSTOM_ID), true);
-  assert.equal(VERSION, JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version);
+  const packageInfo = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(VERSION, packageInfo.version);
+  // runtime_unsupported warns on any other major, so it must follow the engines range.
+  assert.match(packageInfo.engines.node, new RegExp(`^>=${SUPPORTED_NODE_MAJOR}\\.\\d+\\.\\d+ <${SUPPORTED_NODE_MAJOR + 1}$`));
 });
 
 test('panel discovery recognises legacy rows and nested V2 buttons without matching other components', () => {
@@ -187,15 +252,25 @@ test('guild message events are enabled; message content is requested only when c
   assert.ok(options.partials?.includes(Partials.Message));
   assert.deepEqual(options.allowedMentions, { parse: [], repliedUser: false });
   assert.ok(options.makeCache);
+  assert.deepEqual(options.rest, { timeout: 10_000, retries: 1, invalidRequestWarningInterval: 500 });
 });
 
-test('login hints are limited to DisallowedIntents errors and close code 4014', () => {
-  for (const code of ['DisallowedIntents', 4014]) {
-    assert.match(intentFailureHint({ code })!, /Server Members and Presence.*Enable Message Content/);
-    assert.doesNotMatch(intentFailureHint({ code }, false)!, /Message Content/);
+test('intent hints cover the discord.js code, close code 4014, and the @discordjs/ws login error', () => {
+  for (const error of [{ code: 'DisallowedIntents' }, { code: 4014 }, new Error('Used disallowed intents')]) {
+    assert.match(gatewayFailureHint(error)!, /Server Members and Presence.*Enable Message Content/);
+    assert.doesNotMatch(gatewayFailureHint(error, false)!, /Message Content/);
   }
-  for (const error of [{ code: 'TokenInvalid' }, { code: 4004 }, new Error('Used disallowed intents'), null, 'secret']) {
-    assert.equal(intentFailureHint(error), undefined);
+});
+
+test('token, invalid-intent, and session-limit failures get their own hint; other errors get none', () => {
+  for (const error of [{ code: 'TokenInvalid' }, { code: 4004 }, new Error('Authentication failed')]) {
+    assert.match(gatewayFailureHint(error)!, /DISCORD_TOKEN/);
+  }
+  for (const error of [{ code: 4013 }, new Error('Used invalid intents')]) assert.match(gatewayFailureHint(error)!, /intents/);
+  assert.match(gatewayFailureHint(new Error('Not enough sessions remaining to spawn 1 shards; only 0 remaining'))!,
+    /session-start limit/);
+  for (const error of [{ code: 4000 }, { code: 'ECONNRESET' }, new Error('secret text'), null, 'secret']) {
+    assert.equal(gatewayFailureHint(error), undefined);
   }
 });
 
@@ -226,4 +301,43 @@ test('error diagnostics exclude tokens, request data, and raw error text', () =>
   });
   assert.equal(errorSummary(error), 'DiscordAPIError code=50013 status=403');
   assert.equal(errorSummary({ token: 'secret' }), 'UnknownError');
+});
+
+test('error summaries keep the type and codes of discord.js, REST, Node and SQLite errors, never their text', () => {
+  // @discordjs/rest names API errors without a space, e.g. 'DiscordAPIError[10003]'.
+  const api = Object.assign(new Error('Unknown Channel https://discord.com/api/webhooks/1/secret-token'), { code: 10003, status: 404 });
+  Object.defineProperty(api, 'name', { get: () => 'DiscordAPIError[10003]' });
+  assert.equal(errorSummary(api), 'DiscordAPIError code=10003 status=404');
+  const djs = Object.assign(new Error('An invalid token was provided.'), { code: 'TokenInvalid' });
+  djs.name = 'DiscordjsError [TokenInvalid]';
+  assert.equal(errorSummary(djs), 'DiscordjsError code=TokenInvalid');
+  assert.equal(errorSummary(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })), 'Error code=ECONNRESET');
+  assert.equal(errorSummary(Object.assign(new Error('database is locked'), { code: 'ERR_SQLITE_ERROR', errcode: 5 })),
+    'Error code=ERR_SQLITE_ERROR errcode=5');
+  assert.equal(errorSummary(Object.assign(new Error('x'), { code: 'not a code; secret' })), 'Error');
+  const odd = new Error('x'); odd.name = 'Name with <spaces> and secret';
+  assert.equal(errorSummary(odd), 'Error');
+  // The type survives brackets that are not plain codes; the bracket text itself is never logged.
+  const limited = new Error('x'); limited.name = 'RateLimitError[/channels/:id/messages]';
+  assert.equal(errorSummary(limited), 'RateLimitError');
+  const oauth = Object.assign(new Error('x'), { status: 400 });
+  Object.defineProperty(oauth, 'name', { get: () => 'DiscordAPIError[invalid-request]' });
+  assert.equal(errorSummary(oauth), 'DiscordAPIError status=400');
+  assert.equal(errorFrames(limited), undefined);
+});
+
+test('stack frames keep only "at" lines and are withheld for Discord API errors', () => {
+  const own = new TypeError('message with secret-value\nsecond line with secret-value');
+  const frames = errorFrames(own)!;
+  assert.match(frames, /^at /);
+  assert.ok(!frames.includes('secret-value'));
+  const api = new Error('https://discord.com/api/interactions/1/secret-token/callback');
+  Object.defineProperty(api, 'name', { get: () => 'DiscordAPIError[10062]' });
+  assert.equal(errorFrames(api), undefined);
+  assert.equal(errorFrames('not an error'), undefined);
+  // An indented 'at …' line inside the message is not a frame: only the trailing run of locations is kept.
+  const sneaky = new Error('first line\n    at secret-value (file:///x.js:1:1)\nthird line');
+  const kept = errorFrames(sneaky)!;
+  assert.ok(!kept.includes('secret-value'));
+  assert.match(kept, /^at /);
 });

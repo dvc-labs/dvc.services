@@ -7,8 +7,25 @@ import type { BulletinGateway } from './bulletin.js';
 import { assertSafeMemberRole, BULLETIN_JOIN_REASON, BULLETIN_LEAVE_REASON, BULLETIN_PANEL_BUTTON, hasEnabledButton, hasMatchingButton,
   MINECRAFTER_ROLE_REASON, serverAccessRole, VERIFICATION_AUDIT_REASON, VERIFY_CUSTOM_ID, type AccessRoles } from './policy.js';
 import { verificationPanel } from './ui.js';
-import type { MinecrafterGateway } from './cherry-creek.js';
+import { ApplicantIneligibleError, type MinecrafterGateway, type RoleStatus } from './cherry-creek.js';
 import type { VerificationGateway } from './verification.js';
+
+function hasErrorCode(error: unknown, ...codes: readonly (number | string)[]): boolean {
+  return !!error && typeof error === 'object' && 'code' in error && codes.some(code => code === error.code);
+}
+
+// The first of these roles that can view the channel, as '@everyone' or a role mention, or undefined when none can.
+// Reads the overwrites and roles discord.js keeps current from gateway events, so a check costs no REST call.
+export function channelViewer(guild: Guild, channel: TextChannel, roleIds: readonly (string | undefined)[]): string | undefined {
+  for (const id of roleIds) {
+    if (!id) continue;
+    const role = id === guild.id ? guild.roles.everyone : guild.roles.cache.get(id);
+    if (role && channel.permissionsFor(role).has(PermissionFlagsBits.ViewChannel)) {
+      return id === guild.id ? '@everyone' : roleMention(id);
+    }
+  }
+  return undefined;
+}
 
 // Shared by every role the bot hands out: it exists, is safe to self-assign, and sits below the bot.
 async function assertRoleAssignable(guild: Guild, roleId: string, envName: string, label: string) {
@@ -73,14 +90,19 @@ export class DiscordBulletinGateway implements BulletinGateway {
 }
 
 export class DiscordMinecrafterGateway implements MinecrafterGateway {
-  constructor(private readonly guild: Guild, private readonly config: AccessRoles, readonly roleId: string,
-    private readonly moderationChannel: TextChannel) {}
+  constructor(private readonly guild: Guild, private readonly config: AccessRoles & Pick<Config, 'bulletinRoleId'>,
+    readonly roleId: string, private readonly moderationChannel: TextChannel) {}
 
   async assertRoleAssignable(): Promise<void> {
-    const role = await assertRoleAssignable(this.guild, this.roleId, 'MINECRAFTER_ROLE_ID', 'Minecrafter');
-    if (this.moderationChannel.permissionsFor(role).has(PermissionFlagsBits.ViewChannel)) {
+    await assertRoleAssignable(this.guild, this.roleId, 'MINECRAFTER_ROLE_ID', 'Minecrafter');
+    if (channelViewer(this.guild, this.moderationChannel, [this.roleId])) {
       throw new SetupError('Keep MOD_CHANNEL_ID private: remove View Channel from the Minecrafter role.');
     }
+  }
+
+  moderationChannelViewer(): string | undefined {
+    return channelViewer(this.guild, this.moderationChannel,
+      [this.guild.id, this.config.verificationRoleId, this.config.bulletinRoleId, this.roleId]);
   }
 
   private async readMember(userId: string): Promise<RESTGetAPIGuildMemberResult | null> {
@@ -88,25 +110,27 @@ export class DiscordMinecrafterGateway implements MinecrafterGateway {
     try {
       return await this.guild.client.rest.get(Routes.guildMember(this.guild.id, userId)) as RESTGetAPIGuildMemberResult;
     } catch (error) {
-      if (error && typeof error === 'object' && 'code' in error && error.code === RESTJSONErrorCodes.UnknownMember) return null;
+      if (hasErrorCode(error, RESTJSONErrorCodes.UnknownMember)) return null;
       throw error;
     }
   }
 
   async prepareAward(userId: string): Promise<() => Promise<void>> {
     await this.assertRoleAssignable();
+    const ineligible = 'The applicant must still have access to dvc.labs before receiving the Minecrafter role.';
     const member = await this.readMember(userId);
-    if (!member || member.user.bot || member.pending || !serverAccessRole(new Set(member.roles), this.config)) {
-      throw new SetupError('The applicant must still have access to dvc.labs before receiving the Minecrafter role.');
-    }
+    if (!member) throw new ApplicantIneligibleError('left', ineligible);
+    if (member.pending) throw new ApplicantIneligibleError('pending', ineligible);
+    if (member.user.bot || !serverAccessRole(new Set(member.roles), this.config)) throw new ApplicantIneligibleError('no_access', ineligible);
     return async () => {
       if (member.roles.includes(this.roleId)) return;
       await this.guild.members.addRole({ user: userId, role: this.roleId, reason: MINECRAFTER_ROLE_REASON });
     };
   }
 
-  async hasRole(userId: string, roleId: string): Promise<boolean> {
-    return (await this.readMember(userId))?.roles.includes(roleId) ?? false;
+  async roleStatus(userId: string, roleId: string): Promise<RoleStatus> {
+    const member = await this.readMember(userId);
+    return !member ? 'left' : member.roles.includes(roleId) ? 'held' : 'missing';
   }
 }
 
@@ -126,7 +150,7 @@ export function discordPanelRepository(channel: TextChannel, config: Pick<Config
     async get(id) {
       try { return panelMessage(await channel.messages.fetch({ message: id, cache: false, force: true })); }
       catch (error) {
-        if (error && typeof error === 'object' && 'code' in error && error.code === 10008) return null;
+        if (hasErrorCode(error, RESTJSONErrorCodes.UnknownMessage)) return null;
         throw error;
       }
     },
@@ -142,7 +166,7 @@ export function discordPanelRepository(channel: TextChannel, config: Pick<Config
     async retireBulletin(id) {
       try { await channel.messages.delete(id); }
       catch (error) {
-        if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 10008) throw error;
+        if (!hasErrorCode(error, RESTJSONErrorCodes.UnknownMessage)) throw error;
       }
     },
   };
@@ -150,22 +174,22 @@ export function discordPanelRepository(channel: TextChannel, config: Pick<Config
 
 export function logChannelChatCopyBlockReason(guild: Guild, channel: TextChannel, config: Config): string | undefined {
   if (!config.messageLogContent) return 'Hidden because message text logging is disabled.';
-  const ordinaryRoles = [config.verificationRoleId, guild.id, config.bulletinRoleId, config.minecrafterRoleId];
-  for (const id of ordinaryRoles) {
-    if (!id) continue;
-    const role = id === guild.id ? guild.roles.everyone : guild.roles.cache.get(id);
-    if (role && channel.permissionsFor(role).has(PermissionFlagsBits.ViewChannel)) {
-      return 'Hidden because the logs channel is visible to ' + (id === guild.id ? '@everyone' : roleMention(id));
-    }
-  }
-  return undefined;
+  const viewer = channelViewer(guild, channel, [config.verificationRoleId, guild.id, config.bulletinRoleId, config.minecrafterRoleId]);
+  return viewer ? 'Hidden because the logs channel is visible to ' + viewer : undefined;
 }
 
 export async function preflight(client: Client<true>, config: Config) {
   if (client.application.id !== config.applicationId) {
     throw new SetupError('APPLICATION_ID does not match DISCORD_TOKEN.');
   }
-  const guild = await client.guilds.fetch(config.guildId);
+  // discord.js rejects rather than returning null for a guild or channel the bot cannot see, so those
+  // answers are mapped to errors that name the variable at fault.
+  const guild = await client.guilds.fetch(config.guildId).catch((error: unknown) => {
+    if (hasErrorCode(error, RESTJSONErrorCodes.UnknownGuild, RESTJSONErrorCodes.MissingAccess)) {
+      throw new SetupError('The bot is not a member of GUILD_ID. Check the ID and invite the bot to that server.');
+    }
+    throw error;
+  });
   const gateway = new DiscordVerificationGateway(guild, config);
   await gateway.assertRoleAssignable();
   if (config.adminRoleId && !await guild.roles.fetch(config.adminRoleId, { force: true })) {
@@ -178,13 +202,17 @@ export async function preflight(client: Client<true>, config: Config) {
   }
   const me = await guild.members.fetchMe();
   if (!me.permissions.has(PermissionFlagsBits.ViewAuditLog)) {
-    throw new SetupError('Give the bot View Audit Log permission for v0.2.0 server activity logging.');
+    throw new SetupError('Give the bot View Audit Log permission for server activity logging.');
   }
 
   async function channel(id: string, label: string): Promise<TextChannel> {
-    const result = await guild.channels.fetch(id);
+    const result = await guild.channels.fetch(id).catch((error: unknown) => {
+      // Unknown, unviewable, or in another server: all mean the ID does not name a usable channel.
+      if (hasErrorCode(error, RESTJSONErrorCodes.UnknownChannel, RESTJSONErrorCodes.MissingAccess, 'GuildChannelUnowned')) return null;
+      throw error;
+    });
     if (result?.type !== ChannelType.GuildText) {
-      throw new SetupError(`${label} must be a standard text channel in GUILD_ID.`);
+      throw new SetupError(`${label} must be a standard text channel in GUILD_ID that the bot can view.`);
     }
     const permissions = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages,
       PermissionFlagsBits.EmbedLinks, PermissionFlagsBits.ReadMessageHistory];
@@ -201,9 +229,8 @@ export async function preflight(client: Client<true>, config: Config) {
   if (config.modChannelId && config.minecraftChannelId) {
     const mod = await channel(config.modChannelId, 'MOD_CHANNEL_ID');
     const minecraft = await channel(config.minecraftChannelId, 'MINECRAFT_CHANNEL_ID');
-    const memberRoles = [config.verificationRoleId, config.bulletinRoleId]
-      .flatMap(id => id ? guild.roles.cache.get(id) ?? [] : []);
-    if ([guild.roles.everyone, ...memberRoles].some(role => mod.permissionsFor(role).has(PermissionFlagsBits.ViewChannel))) {
+    // The Minecrafter role is checked when Cherry Creek starts, so a mistake there disables only Cherry Creek.
+    if (channelViewer(guild, mod, [guild.id, config.verificationRoleId, config.bulletinRoleId])) {
       throw new SetupError('Keep MOD_CHANNEL_ID private: do not grant View Channel to @everyone, the verification role, or the Bulletin role.');
     }
     cherryChannels = { mod, minecraft };

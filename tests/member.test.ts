@@ -4,9 +4,9 @@ import {
   ActivityType, Collection, GuildMemberFlagsBitField, MessageFlags, PermissionFlagsBits,
   PermissionsBitField, UserFlagsBitField, type Guild, type GuildMember, type Role, type User,
 } from 'discord.js';
-import { buildMemberReport, loadMemberReport, MemberLookupLimiter, MemberReportCache, memberCard, memberView,
-  memberNavigationId, parseMemberNavigation } from '../src/member.js';
-import { messageText, testConfig } from './helpers.js';
+import { buildMemberReport, EXPIRED_CARD_NOTE, expiredMemberComponents, loadMemberReport, MemberLookupLimiter, MemberReportCache,
+  memberCard, memberView, memberNavigationId, parseMemberNavigation } from '../src/member.js';
+import { messageButtons, messageText, testConfig } from './helpers.js';
 
 function fixture(roleCount = 2) {
   const config = testConfig();
@@ -154,6 +154,36 @@ test('public views omit permissions, hierarchy, devices, activities, and voice d
   }
   assert.equal(view.pages.some(page => page.staffOnly), false);
   assert.ok(memberView(report, true).pages.some(page => page.title === 'Presence and voice'));
+});
+
+test('the public page lists only real profile badges; other account flags such as Spammer are staff-only', () => {
+  const f = fixture();
+  f.user.flags = new UserFlagsBitField(UserFlagsBitField.Flags.Spammer | UserFlagsBitField.Flags.HypeSquadOnlineHouse1
+    | UserFlagsBitField.Flags.ActiveDeveloper | UserFlagsBitField.Flags.BotHTTPInteractions);
+  const report = f.report();
+  const field = (staff: boolean, name: string) => memberView(report, staff).pages.flatMap(page => page.fields)
+    .find(item => item.name === name)?.value;
+  assert.equal(field(false, 'Public account badges'), 'HypeSquad Bravery · Active Developer');
+  assert.equal(field(false, 'Other account flags'), undefined);
+  assert.equal(field(true, 'Other account flags'), 'Bot httpinteractions · Spammer');
+  const publicText = memberView(report, false).pages.map((_, index) => messageText(memberCard(report, '888888888888888888', index))).join('\n');
+  assert.ok(!/spammer/i.test(publicText));
+  f.user.flags = new UserFlagsBitField();
+  assert.equal(memberView(f.report(), false).pages.flatMap(page => page.fields)
+    .find(item => item.name === 'Public account badges')?.value, 'None');
+});
+
+test('an expired card keeps its content and link, disables its other buttons, and notes the expiry once', () => {
+  const report = fixture().report();
+  const components = memberCard(report, '888888888888888888', 1, { snapshotAt: 1_700_000_000_000 }).components.map(component => component.toJSON());
+  const expired = expiredMemberComponents(components);
+  const again = expiredMemberComponents(expired);
+  assert.deepEqual(messageButtons(again).map(button => [button.label, button.disabled]),
+    [['Previous', true], ['Next', true], ['Open profile', false], ['Staff details', true]]);
+  assert.equal(messageText(again).split(EXPIRED_CARD_NOTE).length, 2);
+  assert.ok(messageText(again).includes('Snapshot <t:1700000000:R>'));
+  // The original components are not modified.
+  assert.ok(!messageText(components).includes(EXPIRED_CARD_NOTE));
 });
 
 test('per-message snapshots isolate public/staff data, remain stable, expire, and have bounded capacity', () => {

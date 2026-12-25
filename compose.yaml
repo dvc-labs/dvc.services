@@ -8,6 +8,8 @@ services:
       DATA_DIR: /data
     mem_limit: 512m
     cpus: 0.5
+    # The bot runs about a dozen threads; the limit keeps a runaway process from exhausting the host's PIDs.
+    pids_limit: 128
     read_only: true
     tmpfs:
       - /tmp:size=16m,mode=1777

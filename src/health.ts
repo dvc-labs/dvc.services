@@ -1,4 +1,11 @@
 import { createServer, type Server } from 'node:http';
+import { isIPv6 } from 'node:net';
+
+// A listener on an unspecified address also accepts loopback, so a local probe never needs the host's own address.
+export function probeUrl(host: string, port: number): string {
+  const target = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
+  return `http://${isIPv6(target) ? `[${target}]` : target}:${port}/readyz`;
+}
 
 export function createHealthServer(isReady: () => boolean): Server {
   const server = createServer((request, response) => {
