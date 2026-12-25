@@ -246,7 +246,7 @@ test('native AutoMod audit events identify the actual action and rule without a 
   const channelId = '999999999999999999';
   const entry = { id: '100000000000000004', action: AuditLogEvent.AutoModerationBlockMessage, executorId: null,
     targetId: f.member.id, targetType: 'Unknown', target: null, reason: null, changes: [],
-    extra: { channel: { id: channelId }, autoModerationRuleName: 'Caps Lock' } };
+    extra: { channel: { id: channelId }, autoModerationRuleName: 'Block slurs aimed at Jane Doe' } };
   f.activity.auditEntry(entry as unknown as GuildAuditLogsEntry, f.member.guild as unknown as Guild);
   f.activity.auditEntry(entry as unknown as GuildAuditLogsEntry, f.member.guild as unknown as Guild);
   await f.flush();
@@ -257,8 +257,13 @@ test('native AutoMod audit events identify the actual action and rule without a 
   assert.match(event.title, /AutoMod · Message blocked/);
   assert.equal(event.targetUserId, f.member.id);
   assert.equal(event.channelId, channelId);
-  assert.ok(event.fields?.some(field => field.name === 'Rule' && field.value === 'Caps Lock'));
+  assert.deepEqual(event.staffFields, [{ name: 'Rule', value: 'Block slurs aimed at Jane Doe' }]);
+  assert.deepEqual(event.fields, [{ name: 'Audit entry', value: '`100000000000000004`' }]);
   assert.deepEqual(f.messages, []);
+  // Rule names are staff free text: the console line only says that the rule had one.
+  const line = f.lines.find(item => item.event === 'automod_action')!;
+  assert.equal(line.ruleNamed, true);
+  assert.doesNotMatch(f.raw.join('\n'), /Jane|slurs|Rule:/);
 });
 
 test('voice channel changes log native references and ignore microphone-only updates', async () => {
@@ -435,7 +440,7 @@ test('native audit cards get typed titles, permission flag diffs, overwrite targ
     'Channel permissions added', 'Channel permissions removed', 'Role deleted', 'Member timed out', 'Members pruned',
     'Message pinned', 'Server audit · Action 240']);
   assert.equal(field(role, 'Permissions'), '+Administrator · −Send messages');
-  assert.equal(field(role, 'Colour'), '#000000 → #1abc9c');
+  assert.equal(field(role, 'Colour'), 'Default → #1abc9c');
   assert.equal(field(everyone, 'Overwrite for'), '@everyone');
   assert.equal(field(everyone, 'Allowed'), '+View channel');
   assert.equal(field(everyone, 'Denied'), '−View channel');
@@ -470,7 +475,9 @@ test('AutoMod quarantine cards say why the rule name is missing instead of hidin
   await f.flush();
   assert.equal(f.events[0]!.outcome, 'quarantined');
   assert.equal(f.events[0]!.targetUserId, f.member.id);
-  assert.equal(f.events[0]!.fields![0]!.value, 'Not passed on for quarantines; see Server Settings → Audit Log');
+  assert.deepEqual(f.events[0]!.staffFields, [{ name: 'Rule',
+    value: 'Not passed on for quarantines; see Server Settings → Audit Log' }]);
+  assert.equal(f.lines.find(line => line.event === 'automod_action')!.ruleNamed, false);
 });
 
 test('voice cards show how long the member was in the channel when this process saw them join', async () => {
@@ -487,6 +494,50 @@ test('voice cards show how long the member was in the channel when this process 
     [{ name: 'Time in previous channel', value: '1 h 12 min' }], [{ name: 'Time in channel', value: '1 min' }], []]);
   assert.deepEqual(f.lines.filter(line => line.event === 'voice_channel_changed').map(line => line.sessionMs),
     [undefined, 72 * 60_000, 90_000, undefined]);
+});
+
+test('voice session times are dropped when the stored channel is not the one left, or after Discord replaced voice states', async () => {
+  const f = fixture();
+  const voice = (channelId: string | null, id = f.member.id) => ({ id, guild: f.member.guild, channelId }) as unknown as VoiceState;
+  const [v1, v2] = ['100000000000000001', '100000000000000002'];
+  // Seen joining V1; a re-identify gap hides the move to V2, so leaving V2 cannot reuse the V1 start time.
+  f.activity.voiceChanged(voice(null), voice(v1));
+  f.setNow(f.now() + 61 * 60_000);
+  f.activity.voiceChanged(voice(v2), voice(null));
+  // Seen joining V1, then left and rejoined V1 unseen: only the reset tells the two sessions apart.
+  f.activity.voiceChanged(voice(null), voice(v1));
+  f.setNow(f.now() + 60 * 60_000);
+  f.activity.resetVoiceSessions();
+  f.setNow(f.now() + 60_000);
+  f.activity.voiceChanged(voice(v1), voice(null));
+  // A join seen after the reset is timed again.
+  f.activity.voiceChanged(voice(null), voice(v2));
+  f.setNow(f.now() + 120_000);
+  f.activity.voiceChanged(voice(v2), voice(null));
+  await f.flush();
+  assert.deepEqual(f.events.map(event => [event.outcome, event.fields!.slice(1)]), [['joined', []], ['left', []], ['joined', []],
+    ['left', []], ['joined', []], ['left', [{ name: 'Time in channel', value: '2 min' }]]]);
+  assert.deepEqual(f.lines.filter(line => line.event === 'voice_channel_changed').map(line => line.sessionMs),
+    [undefined, undefined, undefined, undefined, undefined, 120_000]);
+});
+
+test('role colour 0 and user limit 0 read as Default and No limit, not black and zero', async () => {
+  const f = fixture();
+  const guild = f.member.guild as unknown as Guild;
+  for (const entry of [
+    auditEntry({ id: '100000000000000021', action: AuditLogEvent.RoleCreate, targetType: 'Role', targetId: '333333333333333337',
+      changes: [{ key: 'color', new: 0 }] }),
+    auditEntry({ id: '100000000000000022', action: AuditLogEvent.RoleUpdate, targetType: 'Role', targetId: '333333333333333337',
+      changes: [{ key: 'color', old: 0x1abc9c, new: 0 }] }),
+    auditEntry({ id: '100000000000000023', action: AuditLogEvent.ChannelCreate, targetType: 'Channel',
+      targetId: '999999999999999998', changes: [{ key: 'user_limit', new: 0 }] }),
+    auditEntry({ id: '100000000000000024', action: AuditLogEvent.ChannelUpdate, targetType: 'Channel',
+      targetId: '999999999999999998', changes: [{ key: 'user_limit', old: 0, new: 5 }] }),
+  ]) f.activity.auditEntry(entry, guild);
+  await f.flush();
+  assert.deepEqual(f.events.map(event => event.staffFields), [[{ name: 'Colour', value: 'Default' }],
+    [{ name: 'Colour', value: '#1abc9c → Default' }], [{ name: 'User limit', value: 'No limit' }],
+    [{ name: 'User limit', value: 'No limit → 5' }]]);
 });
 
 test('username, display name and avatar changes of members reach the staff card, never the console', async () => {

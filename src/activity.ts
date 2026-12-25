@@ -102,7 +102,9 @@ function shownValue(key: string, value: unknown): string {
   if (typeof value === 'boolean') return value ? 'Yes' : 'No';
   if (key === 'communication_disabled_until' && typeof value === 'string') return discordTime(Date.parse(value));
   if (typeof value === 'number') {
-    if (key === 'color') return '#' + value.toString(16).padStart(6, '0');
+    // Discord uses 0 for 'no colour' and 'no limit'; shown literally they read as black and a limit of zero.
+    if (key === 'color') return value ? '#' + value.toString(16).padStart(6, '0') : 'Default';
+    if (key === 'user_limit' && !value) return 'No limit';
     if (key === 'rate_limit_per_user') return value ? formatDuration(value * 1_000) : 'Off';
     if (key === 'bitrate') return `${Math.round(value / 1_000)} kbps`;
     return String(value);
@@ -142,8 +144,8 @@ export class GuildActivity {
   private readonly recentJoins = new Map<string, number | null>();
   private readonly auditIds = new Cooldown(3_600_000);
   private readonly welcomeQueue: GuildMember[] = [];
-  // When this process saw each member enter a voice channel; in memory only and bounded.
-  private readonly voiceSince = new Map<string, number>();
+  // Which voice channel this process saw each member enter, and when; in memory only and bounded.
+  private readonly voiceSince = new Map<string, { channelId: string; at: number }>();
   private draining: Promise<void> | undefined;
   private stopped = false;
   private readonly welcomeStop = new AbortController();
@@ -373,14 +375,15 @@ export class GuildActivity {
     const autoMod = autoModOutcomes.get(entry.action);
     if (autoMod) {
       const rule = extraValue(extra, 'autoModerationRuleName');
+      // Rule names are staff free text like role names, so the console only learns whether there was one.
+      consoleFields.ruleNamed = typeof rule === 'string';
       this.record(mode, { event: 'automod_action', title: this.title('AutoMod · ' + autoMod[0]), outcome: autoMod[1],
-        ...(entry.targetId ? { targetUserId: entry.targetId } : {}), ...(channelId ? { channelId } : {}),
-        fields: [{ name: 'Rule', value: typeof rule === 'string' ? displayText(rule, 100)
+        ...(entry.targetId ? { targetUserId: entry.targetId } : {}), ...(channelId ? { channelId } : {}), fields,
+        staffFields: [{ name: 'Rule', value: typeof rule === 'string' ? displayText(rule, 100)
           // discord.js 14 parses the options of AutoMod entries 143-145 only, so a quarantine arrives without its rule.
           : entry.action === AuditLogEvent.AutoModerationQuarantineUser
-            ? 'Not passed on for quarantines; see Server Settings → Audit Log' : 'Name unavailable' },
-          { name: 'Audit entry', value: '`' + entry.id + '`' }],
-        staffFields, consoleFields });
+            ? 'Not passed on for quarantines; see Server Settings → Audit Log' : 'Name unavailable' }, ...staffFields],
+        consoleFields });
       return;
     }
     for (const [key, name] of [['$add', 'Roles added'], ['$remove', 'Roles removed']] as const) {
@@ -448,12 +451,12 @@ export class GuildActivity {
     const since = this.voiceSince.get(after.id);
     this.voiceSince.delete(after.id);
     if (after.channelId) {
-      this.voiceSince.set(after.id, now);
+      this.voiceSince.set(after.id, { channelId: after.channelId, at: now });
       if (this.voiceSince.size > MAX_VOICE_SESSIONS) this.voiceSince.delete(this.voiceSince.keys().next().value!);
     }
     const fields: CardField[] = before.channelId ? [{ name: 'Previous channel', value: channelMention(before.channelId) }] : [];
-    // Only known when this process saw the member enter that channel.
-    const sessionMs = before.channelId && since !== undefined ? now - since : undefined;
+    // Only known when this process saw the member enter that channel; a move it missed leaves another channel stored.
+    const sessionMs = since && since.channelId === before.channelId ? now - since.at : undefined;
     if (sessionMs !== undefined) {
       fields.push({ name: after.channelId ? 'Time in previous channel' : 'Time in channel', value: formatDuration(sessionMs) });
     }
@@ -462,6 +465,10 @@ export class GuildActivity {
       ...(after.channelId ? { channelId: after.channelId } : {}), fields,
       ...(sessionMs === undefined ? {} : { consoleFields: { sessionMs } }) });
   }
+
+  // Discord replaces its voice states without update events after a re-identify or a guild outage, so a member may
+  // have left and rejoined the same channel unseen. Session times from before then are no longer known.
+  resetVoiceSessions(): void { this.voiceSince.clear(); }
 
   stop(): void { this.stopped = true; this.welcomeQueue.length = 0; this.welcomeStop.abort(); }
   async flush(): Promise<void> { while (this.draining) await this.draining; }

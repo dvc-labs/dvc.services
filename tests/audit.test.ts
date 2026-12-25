@@ -60,7 +60,8 @@ test('Discord log failures are isolated and later events still drain', async () 
   await audit.flush();
   audit.record({ ...event, outcome: 'next' });
   await audit.flush();
-  assert.deepEqual(delivered, ['awarded', 'next']);
+  // flush() reports the failed card at once, in a Log cards dropped notice.
+  assert.deepEqual(delivered, ['awarded', 'dropped', 'next']);
 });
 
 test('Discord log queue is bounded during an outage or rate limit', async () => {
@@ -72,7 +73,7 @@ test('Discord log queue is bounded during an outage or rate limit', async () => 
   for (let i = 0; i < 250; i++) audit.record(event);
   release();
   await audit.flush();
-  assert.equal(sent, 81); // Successes cannot consume the 20 failure/lifecycle slots.
+  assert.equal(sent, 82); // Successes cannot consume the 20 failure/lifecycle slots; the last card is the drop notice.
 });
 
 test('routine bursts cannot consume reserved verification capacity and critical records are delivered first', async () => {
@@ -88,7 +89,7 @@ test('routine bursts cannot consume reserved verification capacity and critical 
   audit.record(failure);
   release();
   await audit.flush();
-  assert.equal(delivered.length, 62); // One in flight, 60 routine records, one critical record.
+  assert.equal(delivered.length, 63); // One in flight, 60 routine records, one critical record and the drop notice.
   assert.deepEqual(delivered[1], failure);
 });
 
@@ -106,8 +107,8 @@ test('a full mixed queue evicts a routine record to retain a later critical erro
   audit.record({ ...event, event: 'verification_failed', outcome: 'error', priority: 'critical' });
   release();
   await audit.flush();
-  assert.equal(delivered.length, 101);
-  assert.equal(delivered.filter(value => value.priority === 'critical').length, 21);
+  assert.equal(delivered.length, 102); // The queue's 100, the card in flight and the drop notice flush() posts.
+  assert.equal(delivered.filter(value => value.priority === 'critical').length, 22);
   assert.ok(delivered.some(value => value.event === 'verification_failed'));
 });
 
@@ -137,8 +138,8 @@ test('successes can replace routine logs while failures can replace either lower
   for (let i = 0; i < 130; i++) audit.record(event);
   for (let i = 0; i < 25; i++) audit.record({ event: 'verification_failed', title: 'Failed', outcome: 'error', priority: 'critical' });
   release(); await audit.flush();
-  assert.equal(delivered.length, 101);
-  assert.equal(delivered.filter(value => value.priority === 'critical').length, 25);
+  assert.equal(delivered.length, 102);
+  assert.equal(delivered.filter(value => value.priority === 'critical').length, 26);
   assert.equal(delivered.filter(value => value.priority === 'important').length, 75);
 });
 
@@ -334,6 +335,7 @@ test('a single failed card is skipped with a warning; three transient failures i
   assert.deepEqual(lines.filter(line => line.level !== 'info').map(line => [line.event, line.level]), [
     ['logcard_delivery_failed', 'warn'], ['logcard_delivery_failed', 'warn'], ['logcard_delivery_failed', 'warn'],
     ['logcard_delivery_failed', 'warn'], ['logcard_delivery_failed', 'warn'], ['logcard_channel_unavailable', 'error'],
+    ['logcard_dropped', 'warn'], // From flush(); while paused, the recovery notice carries the count instead of a card.
   ]);
   assert.equal(audit.pending, 1);
   time.advance(30_000);
@@ -371,4 +373,36 @@ test('dropped cards are summarised once per minute on the console and in one cri
   assert.equal(delivered[1], notice); // Critical, so sent before the routine backlog.
   time.advance(60_000);
   assert.equal(lines.filter(line => line.event === 'logcard_dropped').length, 1);
+});
+
+test('flush reports an open drop window at once and posts its card before returning; the window timer never repeats it', async () => {
+  const time = fakeTime();
+  const { logger, lines } = captureLogger('info');
+  const audit = new AuditLog(logger, time);
+  const delivered: AuditEvent[] = [];
+  let release!: () => void;
+  const block = () => { const gate = new Promise<void>(resolve => { release = resolve; }); return () => gate; };
+  let blocked = block();
+  audit.setSink(async value => { await blocked(); delivered.push(value); });
+  const burst = () => { for (let i = 0; i < 70; i++) audit.record({ event: 'member_joined', title: 'Joined', outcome: 'joined' }); };
+  // A shutdown within the minute: one join in flight, 60 waiting, 9 refused.
+  burst();
+  release(); await audit.flush();
+  const dropped = () => lines.filter(line => line.event === 'logcard_dropped');
+  assert.deepEqual(dropped().map(line => [line.dropped, line.windowMs]), [[9, 0]]);
+  // Posted while the sink is attached, so it is not lost to the detach() that follows a shutdown flush.
+  assert.equal(delivered.at(-1)?.event, 'logcards_dropped');
+  assert.match(delivered.at(-1)!.detail!, /^9 log cards could not be posted/);
+
+  // A parked process stays alive: a newer window opens before the first window's timer fires.
+  time.advance(30_000);
+  blocked = block();
+  burst();
+  time.advance(30_000); // The first window's timer: already reported, and it must not close the newer window.
+  assert.equal(dropped().length, 1);
+  time.advance(30_000); // The newer window's own timer.
+  assert.deepEqual(dropped().map(line => [line.dropped, line.windowMs]), [[9, 0], [9, 60_000]]);
+  release(); await audit.flush();
+  assert.equal(dropped().length, 2);
+  assert.equal(delivered.filter(value => value.event === 'logcards_dropped').length, 2);
 });

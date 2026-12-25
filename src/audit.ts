@@ -220,11 +220,15 @@ export class AuditLog {
     let window = this.window;
     if (!window) {
       const opened = window = this.window = { start: this.now(), dropped: 0, evicted: 0, failed: 0, byEvent: new Map() };
-      this.schedule(() => this.reportDrops(opened), DROP_WINDOW_MS);
+      // flush() may have reported this window already, and a newer one may be open: only report the window it opened.
+      this.schedule(() => { if (this.window === opened) this.reportDrops(opened); }, DROP_WINDOW_MS);
     }
     window[reason]++;
     for (const counts of [window.byEvent, this.unposted]) counts.set(event.event, (counts.get(event.event) ?? 0) + 1);
   }
+
+  // Reports the open drop window now rather than when its timer fires, which a stopping process never waits for.
+  closeDropWindow(): void { if (this.window) this.reportDrops(this.window); }
 
   private reportDrops({ start, dropped, evicted, failed, byEvent }: DropWindow): void {
     this.window = undefined;
@@ -311,5 +315,11 @@ export class AuditLog {
     }, delay);
   }
 
-  async flush(): Promise<void> { while (this.draining) await this.draining; }
+  async flush(): Promise<void> {
+    while (this.draining) await this.draining;
+    // flush() runs before detach() and exit: report drops still in the window, then wait for their card while the sink
+    // is attached. The queue is now empty or paused, so that card cannot itself be dropped.
+    this.closeDropWindow();
+    while (this.draining) await this.draining;
+  }
 }
