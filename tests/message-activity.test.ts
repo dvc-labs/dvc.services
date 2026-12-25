@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { MessageFlags, type Message, type PartialMessage, type TextChannel } from 'discord.js';
+import { ChannelType, MessageFlags, type Message, type PartialMessage, type TextChannel } from 'discord.js';
 import { AuditLog, discordAuditSink } from '../src/audit.js';
 import { Logger } from '../src/logger.js';
 import { MessageActivity } from '../src/message-activity.js';
@@ -21,16 +21,24 @@ function fixture(messageLogContent = true) {
   let privateLogs = true, ready = true;
   audit.setSink(discordAuditSink({ send: async (payload: unknown) => { cards.push(payload); } } as unknown as TextChannel,
     () => privateLogs ? undefined : 'Hidden because the logs channel is visible to <@&' + config.verificationRoleId + '>'));
-  const activity = new MessageActivity({ config, audit, isReady: () => ready });
-  const original = { id: MESSAGE, channelId: CHANNEL, guildId: config.guildId as string | null, channel: null as unknown,
+  let now = EDITED + 1_000;
+  const activity = new MessageActivity({ config, audit, isReady: () => ready, now: () => now });
+  // A channel members with the verification role can read, unless a test closes it.
+  const audience = { open: true };
+  const verificationRole = { id: config.verificationRoleId };
+  const channel = { type: ChannelType.GuildText, isThread: () => false,
+    permissionsFor: (role: unknown) => ({ has: () => role === verificationRole && audience.open }) };
+  const original = { id: MESSAGE, channelId: CHANNEL, guildId: config.guildId as string | null, channel: channel as unknown,
+    guild: { roles: { cache: new Map([[config.verificationRoleId, verificationRole]]) } },
     author: { id: AUTHOR, bot: false }, system: false, webhookId: null as string | null, content: 'The original lore.',
     editedTimestamp: null as number | null };
   function message(overrides: Partial<typeof original> = {}): Message {
     return { ...original, ...overrides } as unknown as Message;
   }
   const partial = (id = MESSAGE) => ({ ...original, id, author: null, content: null }) as unknown as PartialMessage;
-  return { config, activity, logs, cards, message, partial, flush: () => audit.flush(),
-    exposeLogs: () => { privateLogs = false; }, disable: () => { ready = false; } };
+  return { config, activity, logs, cards, message, partial, channel, flush: () => audit.flush(),
+    exposeLogs: () => { privateLogs = false; }, disable: () => { ready = false; },
+    closeChannel: () => { audience.open = false; }, advance: (ms: number) => { now += ms; } };
 }
 
 test('staff edit and delete cards use the last observed text without repeating edits or copying chat into console logs', async () => {
@@ -121,4 +129,51 @@ test('long message copies fit on an edit card and bulk deletions use one summary
   assert.match(bulk, /Messages deleted in bulk[\s\S]+Showing 2 of 3 messages/);
   assert.ok(bulk.includes('Lore for ' + ids[1]));
   assert.ok(!bulk.includes(ids[2]!));
+});
+
+test('text is copied only from channels the verification role can read; other rooms get metadata and a reason', async () => {
+  const f = fixture();
+  f.activity.created(f.message());
+  f.closeChannel(); // For example a staff room the bot was given access to.
+  f.activity.updated(f.partial(), f.message({ content: 'Leadership notes', editedTimestamp: EDITED }));
+  f.activity.deleted(f.partial());
+  const thread = { type: ChannelType.PrivateThread, isThread: () => true, parentId: CHANNEL, permissionsFor: () => ({ has: () => true }) };
+  const id = '777777777777777775';
+  f.activity.created(f.message({ id, channel: thread, content: 'Private thread text' }));
+  f.activity.deleted({ ...f.partial(id), channel: thread } as unknown as PartialMessage);
+  await f.flush();
+  assert.equal(f.cards.length, 3);
+  for (const card of f.cards) {
+    const text = messageText(card);
+    assert.match(text, /\*\*Message text\*\*\nNot copied: members with the verification role cannot view this channel\./);
+    assert.doesNotMatch(text, /original lore|Leadership|Private thread/);
+    assert.match(text, /<@777777777777777770>/);
+  }
+});
+
+test('an update to an old uncached message is not a new edit, but its snapshot serves the next real edit', async () => {
+  const f = fixture();
+  // After a restart Discord sends the whole message, with yesterday's edit time, when it is pinned today.
+  f.activity.updated(f.partial(), f.message({ content: 'Edited yesterday.', editedTimestamp: EDITED - 86_400_000 }));
+  await f.flush();
+  assert.deepEqual(f.cards, []);
+  f.advance(60_000);
+  f.activity.updated(f.partial(), f.message({ content: 'Edited again now.', editedTimestamp: EDITED + 60_000 }));
+  await f.flush();
+  assert.equal(f.cards.length, 1);
+  assert.match(messageText(f.cards[0]), /Before\*\*\nEdited yesterday\.[\s\S]+After\*\*\nEdited again now\./);
+});
+
+test('message activity before the bot is ready is traced on the console, without text or cards', async () => {
+  const f = fixture();
+  f.disable();
+  f.activity.created(f.message());
+  f.activity.updated(f.partial(), f.message({ content: 'Edited during startup.', editedTimestamp: EDITED }));
+  f.activity.deleted(f.partial());
+  f.activity.bulkDeleted([f.partial('777777777777777773')], CHANNEL);
+  await f.flush();
+  assert.deepEqual(f.cards, []);
+  assert.deepEqual(f.logs.map(([, event, fields]) => [event, fields?.notReady]),
+    [['message_edited', true], ['message_deleted', true], ['messages_bulk_deleted', true]]);
+  assert.doesNotMatch(JSON.stringify(f.logs), /original lore|Edited during/);
 });

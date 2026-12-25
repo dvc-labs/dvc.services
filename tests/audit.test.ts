@@ -4,7 +4,7 @@ import test from 'node:test';
 import { MessageFlags, type TextChannel } from 'discord.js';
 import { AuditLog, discordAuditSink, type AuditEvent } from '../src/audit.js';
 import { Logger } from '../src/logger.js';
-import { messageText } from './helpers.js';
+import { captureLogger, messageText } from './helpers.js';
 
 const event: AuditEvent = { event: 'verification_succeeded', title: 'Member verified', outcome: 'awarded', priority: 'important' };
 
@@ -189,4 +189,186 @@ test('structured console logs redact the configured bot token', () => {
     assert.ok(!line.includes('test-secret-value'));
     assert.ok(line.includes('[REDACTED]'));
   } finally { output.mock.restore(); }
+});
+
+// A controllable clock and timer queue for the delivery-health tests.
+function fakeTime(start = 1_800_000_000_000) {
+  let now = start;
+  const timers: { at: number; task: () => void }[] = [];
+  return {
+    now: () => now,
+    schedule: (task: () => void, ms: number) => { timers.push({ at: now + ms, task }); },
+    timers,
+    advance(ms: number) {
+      now += ms;
+      for (const timer of timers.filter(timer => timer.at <= now)) {
+        timers.splice(timers.indexOf(timer), 1);
+        timer.task();
+      }
+    },
+  };
+}
+
+function apiError(code: number, status: number): Error {
+  return Object.assign(new Error('private request body'), { name: `DiscordAPIError[${code}]`, code, status });
+}
+
+test('staff fields reach the Discord card, even when chat copies are hidden, but never the console line', async () => {
+  const { logger, raw } = captureLogger('debug');
+  const audit = new AuditLog(logger);
+  const sent: unknown[] = [];
+  audit.setSink(discordAuditSink({ send: async (payload: unknown) => { sent.push(payload); } } as unknown as TextChannel,
+    () => 'Hidden because the logs channel is visible to @everyone'));
+  audit.record({ event: 'member_updated', title: 'Member updated', outcome: 'updated', userId: '111111111111111111',
+    staffFields: [{ name: 'Nickname', value: 'Alice Real\\-Name → Bob Real\\-Name' }],
+    discordFields: [{ name: 'After', value: 'chat text' }] });
+  await audit.flush();
+  const text = messageText(sent[0]);
+  assert.match(text, /\*\*Nickname\*\*\nAlice Real\\-Name → Bob Real\\-Name/);
+  assert.match(text, /\*\*Message text\*\*\nHidden because/);
+  assert.doesNotMatch(text, /chat text/);
+  assert.doesNotMatch(raw.join('\n'), /Real|Nickname|chat text/);
+});
+
+test('the console context drops Discord markup: ISO times, typed IDs, plain links and no escapes', () => {
+  const { logger, lines } = captureLogger('info');
+  new AuditLog(logger).record({ event: 'example', title: 'Example', outcome: 'ok', fields: [
+    { name: 'Joined', value: '<t:1700000000:f> (<t:1700000000:R>)' },
+    { name: 'Roles added', value: '<@&333333333333333333> · <@&333333333333333334>' },
+    { name: 'Where', value: '<#222222222222222222> by <@111111111111111111>' },
+    { name: 'Request', value: '[Open moderation card](https://discord.com/channels/1/2/3) · `444444444444444444`' },
+    { name: 'Name', value: '\\*\\*not bold\\*\\* \\_x\\_ **bold** www\u200b.example' },
+  ] });
+  assert.equal(lines[0]!.context, 'Joined: 2023-11-14T22:13:20.000Z | Roles added: role:333333333333333333 · role:333333333333333334'
+    + ' | Where: channel:222222222222222222 by user:111111111111111111'
+    + ' | Request: Open moderation card https://discord.com/channels/1/2/3 · 444444444444444444'
+    + ' | Name: **not bold** _x_ bold www.example');
+});
+
+test('cards show when the event was recorded and say how late a delayed card is', async () => {
+  const time = fakeTime();
+  const sent: unknown[] = [];
+  const sink = discordAuditSink({ send: async (payload: unknown) => { sent.push(payload); } } as unknown as TextChannel,
+    undefined, time.now);
+  const recorded = time.now() - 125_000;
+  await sink({ event: 'member_joined', title: 'Member joined', outcome: 'joined' }, recorded);
+  await sink({ event: 'member_joined', title: 'Member joined', outcome: 'joined' }, time.now() - 3_000);
+  assert.match(messageText(sent[0]), new RegExp(`<t:${Math.floor(recorded / 1_000)}:f> • delivered 2 min late`));
+  assert.doesNotMatch(messageText(sent[1]), /late/);
+
+  // The queue hands the sink the time of record(), not the time of sending.
+  const audit = new AuditLog(new Logger('error', ''), time);
+  const times: (number | undefined)[] = [];
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  audit.setSink(async (_event, at) => { await blocked; times.push(at); });
+  audit.record(event);
+  time.advance(1_000);
+  audit.record(event);
+  assert.equal(audit.pending, 2);
+  time.advance(60_000);
+  release(); await audit.flush();
+  assert.deepEqual(times, [time.now() - 61_000, time.now() - 60_000]);
+  assert.equal(audit.pending, 0);
+});
+
+test('a lost logs channel pauses delivery with one error, probes with backoff, and recovers without losing cards', async () => {
+  const time = fakeTime();
+  const { logger, lines } = captureLogger('debug');
+  const audit = new AuditLog(logger, time);
+  let broken = true;
+  const attempts: string[] = [];
+  const delivered: [string, number | undefined][] = [];
+  audit.setSink(async (value, at) => {
+    attempts.push(value.event);
+    if (broken) throw apiError(50013, 403);
+    delivered.push([value.event, at]);
+  });
+  const recordedAt = time.now();
+  for (let i = 0; i < 5; i++) audit.record({ ...event, event: `card_${i}` });
+  await audit.flush();
+  assert.deepEqual(attempts, ['card_0']); // One REST call, not one per card.
+  assert.equal(audit.pending, 5);
+  const unavailable = lines.filter(line => line.event === 'logcard_channel_unavailable');
+  assert.equal(unavailable.length, 1);
+  assert.equal(unavailable[0]!.level, 'error');
+  assert.equal(unavailable[0]!.error, 'DiscordAPIError code=50013 status=403');
+  assert.doesNotMatch(JSON.stringify(lines), /private request body/);
+
+  time.advance(30_000); // First probe, still refused.
+  await audit.flush();
+  assert.deepEqual(attempts, ['card_0', 'card_0']);
+  assert.equal(time.timers[0]!.at - time.now(), 60_000); // Backoff grows.
+  audit.record({ ...event, event: 'card_5' });
+  await audit.flush();
+  assert.equal(attempts.length, 2); // Records wait while paused.
+
+  broken = false;
+  time.advance(60_000);
+  await audit.flush();
+  assert.equal(lines.filter(line => line.event === 'logcard_channel_unavailable').length, 1);
+  const recovered = lines.find(line => line.event === 'logcard_channel_recovered')!;
+  assert.deepEqual([recovered.level, recovered.failed, recovered.downMs], ['info', 2, 90_000]);
+  assert.deepEqual(delivered.map(([name]) => name),
+    ['card_0', 'logcard_channel_recovered', 'card_1', 'card_2', 'card_3', 'card_4', 'card_5']);
+  assert.equal(delivered[0]![1], recordedAt);
+  assert.equal(lines.some(line => line.event === 'logcard_delivery_failed'), false);
+});
+
+test('a single failed card is skipped with a warning; three transient failures in a row pause delivery', async () => {
+  const time = fakeTime();
+  const { logger, lines } = captureLogger('debug');
+  const audit = new AuditLog(logger, time);
+  const outcomes: string[] = [];
+  audit.setSink(async value => {
+    if (value.outcome === 'bad_card') throw apiError(50035, 400);
+    if (value.outcome === 'timeout') throw Object.assign(new Error('timeout'), { name: 'AbortError' });
+    outcomes.push(value.outcome);
+  });
+  for (const outcome of ['bad_card', 'bad_card', 'bad_card', 'ok', 'timeout', 'timeout', 'timeout', 'later']) {
+    audit.record({ ...event, outcome });
+  }
+  await audit.flush();
+  // Discord refusing a card's content says nothing about the channel, so those never pause delivery.
+  assert.deepEqual(outcomes, ['ok']);
+  assert.deepEqual(lines.filter(line => line.level !== 'info').map(line => [line.event, line.level]), [
+    ['logcard_delivery_failed', 'warn'], ['logcard_delivery_failed', 'warn'], ['logcard_delivery_failed', 'warn'],
+    ['logcard_delivery_failed', 'warn'], ['logcard_delivery_failed', 'warn'], ['logcard_channel_unavailable', 'error'],
+  ]);
+  assert.equal(audit.pending, 1);
+  time.advance(30_000);
+  await audit.flush();
+  // The probe card itself proves the channel works again; the recovery notice follows it.
+  assert.deepEqual(outcomes, ['ok', 'later', 'recovered']);
+});
+
+test('dropped cards are summarised once per minute on the console and in one critical staff card', async () => {
+  const time = fakeTime();
+  const { logger, lines } = captureLogger('info');
+  const audit = new AuditLog(logger, time);
+  const delivered: AuditEvent[] = [];
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  audit.setSink(async value => { await blocked; delivered.push(value); });
+  for (let i = 0; i < 70; i++) audit.record({ event: 'member_joined', title: 'Joined', outcome: 'joined' });
+  for (let i = 0; i < 20; i++) audit.record({ event: 'voice_channel_changed', title: 'Voice', outcome: 'moved' });
+  for (let i = 0; i < 25; i++) audit.record(event);
+  assert.equal(lines.filter(line => line.level === 'warn').length, 0); // No line per dropped record.
+  time.advance(59_000);
+  assert.equal(lines.some(line => line.event === 'logcard_dropped'), false);
+  time.advance(1_000);
+  const dropped = lines.filter(line => line.event === 'logcard_dropped');
+  assert.equal(dropped.length, 1);
+  // One join is in flight and 60 wait, so 9 joins and every voice card are refused; 5 waiting joins make room for successes.
+  assert.deepEqual([dropped[0]!.level, dropped[0]!.dropped, dropped[0]!.evicted, dropped[0]!.windowMs],
+    ['warn', 29, 5, 60_000]);
+  assert.equal(dropped[0]!.byEvent, 'voice_channel_changed=20,member_joined=14');
+  release(); await audit.flush();
+  const notice = delivered.find(value => value.event === 'logcards_dropped')!;
+  assert.equal(notice.priority, 'critical');
+  assert.match(notice.detail!, /^34 log cards could not be posted/);
+  assert.deepEqual(notice.fields, [{ name: 'Not posted', value: 'Voice channel changed: 20 · Member joined: 14' }]);
+  assert.equal(delivered[1], notice); // Critical, so sent before the routine backlog.
+  time.advance(60_000);
+  assert.equal(lines.filter(line => line.event === 'logcard_dropped').length, 1);
 });
