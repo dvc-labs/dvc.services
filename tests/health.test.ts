@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import test from 'node:test';
-import { createHealthServer } from '../src/health.js';
+import { createHealthServer, probeUrl } from '../src/health.js';
 
 test('health endpoints separate process liveness from Discord readiness and expose no config', async t => {
   let ready = false;
@@ -28,4 +28,12 @@ test('health endpoints separate process liveness from Discord readiness and expo
   const head = await fetch(`${base}/readyz`, { method: 'HEAD' });
   assert.equal(head.status, 200);
   assert.equal(await head.text(), '');
+});
+
+test('the probe reaches a listener on any address: loopback for unspecified ones, the address itself otherwise', () => {
+  assert.equal(probeUrl('0.0.0.0', 8080), 'http://127.0.0.1:8080/readyz');
+  assert.equal(probeUrl('::', 8080), 'http://127.0.0.1:8080/readyz');
+  assert.equal(probeUrl('127.0.0.1', 3000), 'http://127.0.0.1:3000/readyz');
+  assert.equal(probeUrl('10.0.0.5', 8080), 'http://10.0.0.5:8080/readyz');
+  assert.equal(probeUrl('::1', 8080), 'http://[::1]:8080/readyz');
 });

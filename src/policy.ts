@@ -117,8 +117,15 @@ export function assertSafeMemberRole(role: {
   if (elevatedPermissions.some(permission => role.permissions.has(permission))) {
     throw new SetupError(`The ${label} role must not grant administrative or moderation permissions.`);
   }
+  // Not staff powers, but nothing a fresh account should get from one click: a server-wide ping, or private server data.
+  if (role.permissions.has(PermissionFlagsBits.MentionEveryone)) {
+    throw new SetupError(`Remove Mention @everyone, @here, and All Roles from the ${label} role: everyone who receives it could ping the whole server.`);
+  }
   if (role.permissions.has(PermissionFlagsBits.ViewGuildInsights)) {
     throw new SetupError(`Remove View Server Insights from the ${label} role before using it for self-service role assignment.`);
+  }
+  if (role.permissions.has(PermissionFlagsBits.ViewCreatorMonetizationAnalytics)) {
+    throw new SetupError(`Remove View Creator Monetization Analytics from the ${label} role before using it for self-service role assignment.`);
   }
 }
 

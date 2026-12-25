@@ -10,7 +10,9 @@ import { DiscordMinecrafterGateway, discordPanelRepository, logChannelChatCopyBl
 import { SetupError } from './errors.js';
 import { HallClient } from './hall.js';
 import { createHealthServer } from './health.js';
-import { Blocker, gatewayReady, observeGateway } from './lifecycle.js';
+import { Blocker, cherrySetupProblem, gatewayReady, InFlight, loggingGapEvent, observeGateway, observeProcess, Readiness,
+  runShutdown, SHUTDOWN_INTERACTION_WAIT_MS, startupFields, storageUnavailableEvent, supportedRuntime, VerificationPanelWatch,
+  type CherryStatus } from './lifecycle.js';
 import { errorFrames, errorSummary, Logger, MIN_REDACTED_SECRET_LENGTH } from './logger.js';
 import { loadMemberReport } from './member.js';
 import { MessageActivity } from './message-activity.js';
@@ -18,13 +20,14 @@ import { ensureVerificationPanel, type VerificationPanelResult } from './panel.j
 import { InteractionRouter } from './router.js';
 import { BotState } from './state.js';
 import { VerificationService } from './verification.js';
-import { VERSION } from './version.js';
+import { SUPPORTED_NODE_MAJOR, VERSION } from './version.js';
 
 let config: Config;
 try { config = loadConfig(); }
 catch (error) {
-  console.error(JSON.stringify({ level: 'error', event: 'configuration_invalid',
-    detail: error instanceof SetupError ? error.message : errorSummary(error) }));
+  // A normal line (timestamp, level), still redacting the secrets in case a future message ever echoes one.
+  new Logger('info', [process.env.DISCORD_TOKEN?.trim(), process.env.HALLAI_API_KEY?.trim()]).write('error',
+    'configuration_invalid', { detail: error instanceof SetupError ? error.message : errorSummary(error) });
   process.exit(1);
 }
 
@@ -45,7 +48,6 @@ const client = new Client({
 
 let operational = false;
 let stopping = false;
-let currentPanelId: string | undefined;
 let state: BotState | undefined;
 let verification: VerificationService | undefined;
 let bulletin: BulletinService | undefined;
@@ -53,7 +55,10 @@ let cherry: CherryCreek | undefined;
 let refreshPanel: (() => Promise<VerificationPanelResult>) | undefined;
 const activity = new GuildActivity({ config, audit, isReady: () => operational && !stopping });
 const messages = new MessageActivity({ config, audit, isReady: () => operational && !stopping });
-const health = createHealthServer(() => operational && !stopping && gatewayReady(client));
+const panels = new VerificationPanelWatch(audit, config);
+const readiness = new Readiness(logger);
+const handlers = new InFlight();
+const health = createHealthServer(() => readiness.ready && gatewayReady(client));
 const blocker = new Blocker(logger, {
   // Recorded before release() flushes, so staff see the pause in the logs channel while the client still works.
   report: (reason, detail, retryMs) => audit.record({ event: 'bot_blocked', title: 'dvc.services paused', outcome: 'error',
@@ -61,6 +66,7 @@ const blocker = new Blocker(logger, {
     consoleFields: { reason, retryInMs: retryMs } }),
   release: async () => {
     operational = false;
+    readiness.set('parked', true);
     activity.stop();
     try { await activity.flush(); await audit.flush(); }
     finally { audit.detach(); await client.destroy(); }
@@ -79,25 +85,28 @@ async function shutdown(reason: string, code: number): Promise<void> {
   if (stopping) return;
   stopping = true;
   operational = false;
+  readiness.set('stopping', true);
   blocker.cancel();
   activity.stop();
+  // Aborts Hall requests, so /ask handlers finish quickly and can still reply.
   hall?.close();
-  const forcedExit = setTimeout(() => {
-    logger.write('error', 'shutdown_forced', { reason, outcome: 'Pending work abandoned after 8 s' });
-    process.exit(code);
-  }, 8_000);
-  forcedExit.unref();
-  audit.record({ event: 'bot_stopping', title: 'dvc.services stopping', outcome: reason, priority: 'critical',
-    level: code === 0 ? 'info' : 'warn' });
-  try { await activity.flush(); await audit.flush(); }
-  finally {
-    await client.destroy();
-    state?.close();
-    health.closeAllConnections();
-    if (health.listening) await new Promise<void>(resolve => health.close(() => resolve()));
-    clearTimeout(forcedExit);
-    process.exit(code);
-  }
+  await runShutdown(logger, { reason, code, exit: exitCode => process.exit(exitCode), steps: [
+    ['announce', () => audit.record({ event: 'bot_stopping', title: 'dvc.services stopping', outcome: reason,
+      priority: 'critical', level: code === 0 ? 'info' : 'warn' })],
+    // Before the flushes: a finishing handler may still record a log card.
+    ['interactions', async () => {
+      const pending = await handlers.settle(SHUTDOWN_INTERACTION_WAIT_MS);
+      if (pending) logger.write('warn', 'shutdown_interactions_abandoned', { pending, waitedMs: SHUTDOWN_INTERACTION_WAIT_MS });
+    }],
+    ['activity_flush', () => activity.flush()],
+    ['logcard_flush', () => audit.flush()],
+    ['client_destroy', () => { audit.detach(); return client.destroy(); }],
+    ['state_close', () => state?.close()],
+    ['health_close', async () => {
+      health.closeAllConnections();
+      if (health.listening) await new Promise<void>(resolve => health.close(() => resolve()));
+    }],
+  ] });
 }
 
 async function initialise(readyClient: Client<true>): Promise<void> {
@@ -111,7 +120,8 @@ async function initialise(readyClient: Client<true>): Promise<void> {
     });
   }
   const changed = await syncCommands(resources.guild);
-  audit.record({ event: 'commands_synced', title: 'Slash commands ready', outcome: changed ? 'updated' : 'unchanged' });
+  audit.record({ event: 'commands_synced', title: 'Slash commands ready', outcome: changed.length ? 'updated' : 'unchanged',
+    ...(changed.length ? { fields: [{ name: 'Changed', value: changed.map(name => '/' + name).join(', ') }] } : {}) });
 
   verification = new VerificationService(resources.gateway);
   if (resources.bulletinGateway) bulletin = new BulletinService(resources.bulletinGateway);
@@ -124,20 +134,21 @@ async function initialise(readyClient: Client<true>): Promise<void> {
   catch (error) {
     try { state?.close(); } catch { /* Keep the storage error useful. */ }
     state = undefined;
-    audit.record({ event: 'bot_storage_unavailable', title: 'Bot storage unavailable', outcome: 'error',
-      detail: error instanceof SetupError ? error.message : 'Could not read bot state. Check the database in DATA_DIR.',
-      priority: 'critical' });
+    audit.record(storageUnavailableEvent(error));
   }
+  let cherryStatus: CherryStatus = resources.cherryChannels ? 'disabled_setup' : 'off';
   if (resources.cherryChannels) {
-    if (!config.minecrafterRoleId) {
-      audit.record({ event: 'cherry_setup_incomplete', title: 'Cherry Creek setup incomplete', outcome: 'disabled',
-        detail: 'Set MINECRAFTER_ROLE_ID to the Minecrafter role, then restart.', priority: 'critical' });
-    } else if (state) {
+    const problem = cherrySetupProblem(config, !!state);
+    if (problem) {
+      cherryStatus = problem.status;
+      audit.record(problem.event);
+    } else if (state && config.minecrafterRoleId) { // Both hold here; repeating them narrows the types.
       const { mod, minecraft } = resources.cherryChannels;
       const role = new DiscordMinecrafterGateway(resources.guild, config, config.minecrafterRoleId, mod);
       try {
         await role.assertRoleAssignable();
         cherry = new CherryCreek(config, mod, minecraft, audit, state, role);
+        cherryStatus = 'enabled';
       } catch (error) {
         audit.record({ event: 'cherry_setup_incomplete', title: 'Cherry Creek setup incomplete', outcome: 'disabled',
           detail: error instanceof SetupError ? error.message : errorSummary(error), priority: 'critical' });
@@ -149,7 +160,7 @@ async function initialise(readyClient: Client<true>): Promise<void> {
   refreshPanel = () => {
     panelTask ??= ensureVerificationPanel(repository, readyClient.user.id, config.verificationMessageId, !bulletinRetired)
       .then(panel => {
-        currentPanelId = panel.id;
+        panels.track(panel.id);
         if (!bulletinRetired) {
           bulletinRetired = true;
           try { state?.mark(marker); }
@@ -168,6 +179,7 @@ async function initialise(readyClient: Client<true>): Promise<void> {
     ...(panel.retiredBulletinCards ? { fields: [{ name: 'Old Bulletin cards removed', value: String(panel.retiredBulletinCards) }] } : {}) });
   if (halted()) return;
   operational = true;
+  readiness.set('starting', false);
   // In the background: re-indexes open cards and prunes stale rows; the first run enables stored pending checks.
   if (cherry) {
     void cherry.indexOpenRequests(() => operational && !halted())
@@ -180,7 +192,12 @@ async function initialise(readyClient: Client<true>): Promise<void> {
     fields: [{ name: 'Guild members', value: String(resources.guild.memberCount) },
       { name: 'Server boosts', value: resources.guild.premiumSubscriptionCount === null ? 'Not reported'
         : String(resources.guild.premiumSubscriptionCount) },
-      { name: 'Boost level', value: String(resources.guild.premiumTier) }] });
+      { name: 'Boost level', value: String(resources.guild.premiumTier) }],
+    consoleFields: { startupMs: Math.round(performance.now()),
+      bulletin: bulletin ? 'enabled' : 'off', hall: hall ? 'enabled' : config.hallWorkerUrl || config.hallApiKey ? 'incomplete' : 'off',
+      cherry: cherryStatus, chatCopies: !config.messageLogContent ? 'disabled' : chatCopyBlockReason() ? 'hidden' : 'copied',
+      commands: changed.length ? 'updated' : 'unchanged', panel: panel.created ? 'created' : 'reused',
+      storage: state ? 'ok' : 'unavailable' } });
 }
 
 const router = new InteractionRouter({
@@ -189,7 +206,7 @@ const router = new InteractionRouter({
   botId: () => client.user?.id ?? '',
   // Not gatewayReady(): Discord replays missed interactions during a resume, before the shard reports Ready.
   isReady: () => operational && !stopping && client.isReady(),
-  panelId: () => currentPanelId,
+  panelId: () => panels.current,
   memberReport: async userId => {
     const guild = client.guilds.cache.get(config.guildId);
     if (!guild) throw new SetupError('The configured server is not available.');
@@ -207,7 +224,7 @@ const router = new InteractionRouter({
   },
 });
 
-client.on(Events.InteractionCreate, interaction => { void router.handle(interaction); });
+client.on(Events.InteractionCreate, interaction => { handlers.track(router.handle(interaction)); });
 function observe(event: string, task: () => void): void {
   try { task(); }
   catch (error) { logger.write('warn', event, { error: errorSummary(error) }); }
@@ -220,9 +237,12 @@ client.on(Events.GuildAuditLogEntryCreate, (entry, guild) => observe('server_aud
 client.on(Events.VoiceStateUpdate, (before, after) => observe('voice_log_failed', () => activity.voiceChanged(before, after)));
 client.on(Events.MessageCreate, message => observe('message_snapshot_failed', () => messages.created(message)));
 client.on(Events.MessageUpdate, (before, after) => observe('message_edit_log_failed', () => messages.updated(before, after)));
-client.on(Events.MessageDelete, message => observe('message_delete_log_failed', () => messages.deleted(message)));
+// A deleted panel gets its own alert instead of a generic deletion card.
+client.on(Events.MessageDelete, message => observe('message_delete_log_failed', () => {
+  if (!panels.deleted(message.id)) messages.deleted(message);
+}));
 client.on(Events.MessageBulkDelete, (deleted, channel) => observe('message_bulk_delete_log_failed',
-  () => messages.bulkDeleted(deleted.values(), channel.id)));
+  () => messages.bulkDeleted([...deleted.values()].filter(message => !panels.deleted(message.id)), channel.id)));
 client.once(Events.ClientReady, readyClient => {
   void initialise(readyClient).catch(error => {
     if (halted()) return;
@@ -234,27 +254,24 @@ client.once(Events.ClientReady, readyClient => {
   });
 });
 observeGateway(client, {
-  logger, messageLogContent: config.messageLogContent,
+  logger, messageLogContent: config.messageLogContent, guildId: config.guildId,
   quiet: () => stopping || blocker.reason !== undefined,
   unrecoverable: (reason, detail) => park(reason, detail),
+  guildAvailable: available => readiness.set('guild_unavailable', !available),
+  gap: downtimeMs => { if (!halted()) audit.record(loggingGapEvent(downtimeMs)); },
 });
+health.on('listening', () => logger.write('info', 'health_listening', { host: config.healthHost, port: config.port }));
 health.on('error', error => {
   logger.write('error', 'health_server_failed', { error: errorSummary(error) });
   void shutdown('health_server_failed', 1);
 });
-process.once('SIGTERM', () => { void shutdown('SIGTERM', 0); });
-process.once('SIGINT', () => { void shutdown('SIGINT', 0); });
-process.on('unhandledRejection', error => {
-  logger.write('error', 'unhandled_rejection', { error: errorSummary(error), stack: errorFrames(error) });
-  void shutdown('unhandled_rejection', 1);
-});
-process.on('uncaughtException', (error, origin) => {
-  logger.write('error', 'uncaught_exception', { error: errorSummary(error), stack: errorFrames(error), origin });
-  void shutdown('uncaught_exception', 1);
-});
+observeProcess(process, logger, (reason, code) => { void shutdown(reason, code); });
 
-health.listen(config.port, '0.0.0.0');
-logger.write('info', 'bot_starting', { version: VERSION, guildId: config.guildId });
+logger.write('info', 'bot_starting', startupFields(config));
+if (!supportedRuntime()) {
+  logger.write('warn', 'runtime_unsupported', { node: process.versions.node, supported: `${SUPPORTED_NODE_MAJOR}.x` });
+}
+health.listen(config.port, config.healthHost);
 try { await client.login(config.token); }
 catch (error) {
   const detail = gatewayFailureHint(error, config.messageLogContent);

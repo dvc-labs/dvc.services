@@ -51,15 +51,23 @@ test('an invalid configuration exits 1, names the variable, and prints no value'
   child.stderr.on('data', chunk => { output += chunk; });
   const [code] = await once(child, 'exit');
   assert.equal(code, 1);
-  assert.match(output, /"event":"configuration_invalid"/);
-  assert.match(output, /GUILD_ID/);
+  // A normal log line, with the timestamp and level every other line has.
+  const line = events(output).find(entry => entry.event === 'configuration_invalid');
+  assert.equal(line?.level, 'error');
+  assert.ok(!Number.isNaN(Date.parse(String(line?.timestamp))));
+  assert.match(String(line?.detail), /GUILD_ID/);
   assert.ok(!output.includes(token));
 });
 
 test('before Discord is ready, /healthz is 200 and /readyz 503; SIGTERM exits 0 and no secret is printed', async () => {
   const bot = await start({ LOGIN_MODE: 'hang', HALLAI_API_KEY: hallKey });
   try {
-    await waitFor(bot, 'bot_starting');
+    await waitFor(bot, 'health_listening');
+    const starting = events(bot.output()).find(line => line.event === 'bot_starting');
+    assert.deepEqual([starting?.node, starting?.logFormat, starting?.healthHost, starting?.hallConfigured],
+      [process.versions.node, 'json', '0.0.0.0', false]);
+    assert.match(String(starting?.discordJs), /^14\./);
+    assert.equal(events(bot.output()).find(line => line.event === 'health_listening')?.port, bot.port);
     assert.equal((await fetch(`http://127.0.0.1:${bot.port}/healthz`)).status, 200);
     assert.equal((await fetch(`http://127.0.0.1:${bot.port}/readyz`)).status, 503);
     const started = Date.now();
@@ -67,12 +75,42 @@ test('before Discord is ready, /healthz is 200 and /readyz 503; SIGTERM exits 0 
     const [code] = await once(bot.child, 'exit');
     assert.equal(code, 0);
     assert.ok(Date.now() - started < 8_000);
-    const stopping = events(bot.output()).find(line => line.event === 'bot_stopping');
+    const lines = events(bot.output());
+    const stopping = lines.find(line => line.event === 'bot_stopping');
     assert.equal(stopping?.level, 'info');
     assert.equal(stopping?.outcome, 'SIGTERM');
+    assert.equal(lines.find(line => line.event === 'shutdown_started')?.reason, 'SIGTERM');
+    const completed = lines.find(line => line.event === 'shutdown_completed');
+    assert.deepEqual([completed?.level, completed?.exitCode, completed?.failedSteps], ['info', 0, 0]);
+    assert.equal(typeof completed?.durationMs, 'number');
+    assert.ok(!lines.some(line => line.event === 'readiness_changed'));
     assert.match(bot.output(), /"event":"hall_setup_incomplete"/);
     assert.ok(!bot.output().includes(token));
     assert.ok(!bot.output().includes(hallKey));
+  } finally { bot.child.kill('SIGKILL'); }
+});
+
+test('a second Ctrl+C during shutdown (npm forwards one) is logged and the shutdown still completes', async () => {
+  const bot = await start({ LOGIN_MODE: 'hang' }, ['./tests/fixtures/offline-login.mjs', './tests/fixtures/slow-destroy.mjs']);
+  try {
+    await waitFor(bot, 'health_listening');
+    bot.child.kill('SIGINT');
+    await waitFor(bot, 'shutdown_started');
+    bot.child.kill('SIGINT');
+    const [code, signal] = await once(bot.child, 'exit');
+    assert.deepEqual([code, signal], [0, null]);
+    const lines = events(bot.output());
+    assert.equal(lines.find(line => line.event === 'shutdown_signal_repeated')?.signal, 'SIGINT');
+    assert.equal(lines.find(line => line.event === 'shutdown_completed')?.reason, 'SIGINT');
+  } finally { bot.child.kill('SIGKILL'); }
+});
+
+test('HEALTH_HOST binds the health listener to one address', async () => {
+  const bot = await start({ LOGIN_MODE: 'hang', HEALTH_HOST: '127.0.0.1' });
+  try {
+    await waitFor(bot, 'health_listening');
+    assert.equal(events(bot.output()).find(line => line.event === 'health_listening')?.host, '127.0.0.1');
+    assert.equal((await fetch(`http://127.0.0.1:${bot.port}/healthz`)).status, 200);
   } finally { bot.child.kill('SIGKILL'); }
 });
 
@@ -149,8 +187,9 @@ test('healthcheck.ts exits 1 while /readyz is 503 and 0 once it is ready', async
   const server = createHealthServer(() => ready).listen(0, '127.0.0.1');
   await once(server, 'listening');
   const { port } = server.address() as { port: number };
-  const run = async () => {
-    const child = spawn(process.execPath, ['--import', 'tsx', 'src/healthcheck.ts'], { env: { PATH: baseEnv.PATH, PORT: String(port) } });
+  const run = async (env: Record<string, string> = {}) => {
+    const child = spawn(process.execPath, ['--import', 'tsx', 'src/healthcheck.ts'],
+      { env: { PATH: baseEnv.PATH, PORT: ` ${port} `, ...env } });
     const [code] = await once(child, 'exit');
     return code;
   };
@@ -158,5 +197,7 @@ test('healthcheck.ts exits 1 while /readyz is 503 and 0 once it is ready', async
     assert.equal(await run(), 1);
     ready = true;
     assert.equal(await run(), 0);
+    assert.equal(await run({ HEALTH_HOST: '127.0.0.1' }), 0);
+    assert.equal(await run({ HEALTH_HOST: 'localhost' }), 1);
   } finally { server.closeAllConnections(); server.close(); }
 });

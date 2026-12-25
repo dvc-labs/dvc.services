@@ -1,17 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ApplicationCommand, ApplicationCommandOptionType, ApplicationCommandType,
-  ChannelType, Client, Collection, SlashCommandBuilder, type Guild } from 'discord.js';
+import { ApplicationCommand, ApplicationCommandOptionType, ApplicationCommandType, ApplicationIntegrationType,
+  ChannelType, Client, Collection, InteractionContextType, SlashCommandBuilder, type Guild } from 'discord.js';
 import { commands, syncCommands } from '../src/commands.js';
 
-function fixture() {
+function fixture(serverFields: Record<string, unknown> = {}) {
   const client = new Client({ intents: [] });
   // Exercise discord.js's actual received-option conversion without a connection.
   const existing = new Collection<string, ApplicationCommand>(commands.map((command, index) => {
     const definition = command.toJSON();
     const received = Reflect.construct(ApplicationCommand, [client, {
       ...JSON.parse(JSON.stringify(definition)), type: definition.type ?? ApplicationCommandType.ChatInput,
-      id: String(index + 1), application_id: '222222222222222222', version: '1',
+      id: String(index + 1), application_id: '222222222222222222', version: '1', ...serverFields,
     }]) as ApplicationCommand;
     return [received.id, received];
   }));
@@ -26,8 +26,32 @@ function fixture() {
 test('command sync ignores command ordering and skips unchanged definitions', async () => {
   const f = fixture();
   f.existing.reverse();
-  assert.equal(await syncCommands(f.guild), false);
+  assert.deepEqual(await syncCommands(f.guild), []);
   assert.deepEqual(f.writes, []);
+});
+
+test('defaults Discord fills in for contexts and integration types do not cause a write on every start', async () => {
+  // Shapes a guild command can come back with although the builders never set these fields.
+  for (const serverFields of [{ contexts: null, integration_types: [ApplicationIntegrationType.GuildInstall] },
+    { contexts: [InteractionContextType.Guild, InteractionContextType.BotDM, InteractionContextType.PrivateChannel],
+      integration_types: [ApplicationIntegrationType.GuildInstall, ApplicationIntegrationType.UserInstall] }]) {
+    const f = fixture(serverFields);
+    assert.deepEqual(await syncCommands(f.guild), [], JSON.stringify(serverFields));
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test('contexts are still compared once a builder sets them', async () => {
+  const about = commands[0]!;
+  about.setContexts(InteractionContextType.Guild);
+  try {
+    const f = fixture({ contexts: [InteractionContextType.Guild, InteractionContextType.BotDM] });
+    assert.deepEqual(await syncCommands(f.guild), ['about']);
+    assert.equal(f.writes.length, 1);
+    const same = fixture({ contexts: [InteractionContextType.Guild] });
+    assert.deepEqual(await syncCommands(same.guild), []);
+  } finally { Reflect.deleteProperty(about, 'contexts'); }
+  assert.equal(about.toJSON().contexts, undefined);
 });
 
 test('the registered set includes a single /ask prompt and no standalone Bulletin or forget command', () => {
@@ -52,7 +76,8 @@ test('command sync updates changed permissions, descriptions, types, and missing
     if (change === 'type') current.type = ApplicationCommandType.User;
     if (change === 'missing') f.existing.delete(current.id);
     if (change === 'extra') f.existing.set('extra', current);
-    assert.equal(await syncCommands(f.guild), true, change);
+    // The result names the command, so the commands_synced card says what changed.
+    assert.deepEqual(await syncCommands(f.guild), ['verification'], change);
     assert.equal(f.writes.length, 1, change);
   }
 });
@@ -69,7 +94,7 @@ test('nested option camelCase fields match API definitions and real changes stil
   commands.push(command);
   try {
     const unchanged = fixture();
-    assert.equal(await syncCommands(unchanged.guild), false);
+    assert.deepEqual(await syncCommands(unchanged.guild), []);
     assert.deepEqual(unchanged.writes, []);
     for (const change of ['length', 'value', 'channels', 'localisation', 'choice', 'order']) {
       const f = fixture();
@@ -93,7 +118,7 @@ test('nested option camelCase fields match API definitions and real changes stil
         label.choices![0]!.value = 'changed';
       }
       if (change === 'order') subcommand.options = [...options].reverse();
-      assert.equal(await syncCommands(f.guild), true, change);
+      assert.deepEqual(await syncCommands(f.guild), ['configure'], change);
       assert.equal(f.writes.length, 1, change);
     }
   } finally { commands.pop(); }

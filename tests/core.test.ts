@@ -5,11 +5,11 @@ import test from 'node:test';
 import { GatewayIntentBits, IntentsBitField, MessageFlags, Partials, PermissionFlagsBits, PermissionsBitField } from 'discord.js';
 import { REQUIRED_GATEWAY_INTENTS, clientOptions, gatewayFailureHint } from '../src/client-options.js';
 import { commands } from '../src/commands.js';
-import { loadConfig } from '../src/config.js';
+import { loadConfig, parseHealthHost, parsePort } from '../src/config.js';
 import { errorFrames, errorSummary } from '../src/logger.js';
 import { assertSafeMemberRole, Cooldown, hasEnabledButton, isTrustedVerificationButton, VERIFY_CUSTOM_ID } from '../src/policy.js';
 import { verificationPanel } from '../src/ui.js';
-import { BRAND_COLOR, CHERRY_CREEK_EMOJI, VERSION } from '../src/version.js';
+import { BRAND_COLOR, CHERRY_CREEK_EMOJI, SUPPORTED_NODE_MAJOR, VERSION } from '../src/version.js';
 import { TEST_MINECRAFT_CHANNEL_ID as minecraft, TEST_MOD_CHANNEL_ID as mod } from './helpers.js';
 
 export function environment(): NodeJS.ProcessEnv {
@@ -29,8 +29,39 @@ test('configuration preserves snowflakes as exact strings and applies defaults',
   assert.equal(config.guildId, '111111111111111111');
   assert.equal(config.port, 8080);
   assert.equal(config.logLevel, 'info');
+  assert.equal(config.logFormat, 'json');
+  assert.equal(config.healthHost, '0.0.0.0');
+  assert.equal('approvalRetentionDays' in config, false);
   assert.equal(config.verificationMessageId, undefined);
   assert.ok(Object.isFrozen(config));
+});
+
+test('LOG_FORMAT, HEALTH_HOST, and APPROVAL_RETENTION_DAYS are validated and never fall back silently', () => {
+  assert.equal(loadConfig({ ...environment(), LOG_FORMAT: ' pretty ' }).logFormat, 'pretty');
+  assert.equal(loadConfig({ ...environment(), LOG_FORMAT: '' }).logFormat, 'json');
+  assert.throws(() => loadConfig({ ...environment(), LOG_FORMAT: 'text' }), { name: 'SetupError', message: /LOG_FORMAT/ });
+  for (const host of ['127.0.0.1', '::', '::1', '10.0.0.5']) {
+    assert.equal(loadConfig({ ...environment(), HEALTH_HOST: ` ${host} ` }).healthHost, host);
+  }
+  for (const host of ['localhost', '0.0.0.0:8080', 'http://127.0.0.1', '256.0.0.1']) {
+    assert.throws(() => loadConfig({ ...environment(), HEALTH_HOST: host }), { name: 'SetupError', message: /HEALTH_HOST/ });
+  }
+  assert.equal(loadConfig({ ...environment(), APPROVAL_RETENTION_DAYS: ' 90 ' }).approvalRetentionDays, 90);
+  assert.equal(loadConfig({ ...environment(), APPROVAL_RETENTION_DAYS: ' ' }).approvalRetentionDays, undefined);
+  for (const days of ['0', '-1', '1.5', '1e3', 'ninety', '36501']) {
+    assert.throws(() => loadConfig({ ...environment(), APPROVAL_RETENTION_DAYS: days }),
+      { name: 'SetupError', message: /APPROVAL_RETENTION_DAYS/ });
+  }
+});
+
+test('the healthcheck parses PORT and HEALTH_HOST exactly like the bot', () => {
+  // A whitespace-only PORT used to make the probe check port 0 while the bot listened on 8080.
+  assert.equal(parsePort({ PORT: '   ' }), 8080);
+  assert.equal(parsePort({ PORT: ' 3000 ' }), 3000);
+  assert.equal(parsePort({}), 8080);
+  assert.throws(() => parsePort({ PORT: '0' }), { name: 'SetupError' });
+  assert.equal(parseHealthHost({}), '0.0.0.0');
+  assert.throws(() => parseHealthHost({ HEALTH_HOST: 'example.com' }), { name: 'SetupError' });
 });
 
 test('Cherry Creek accepts a separate pair of configured channels and rejects half-configured or overlapping destinations', () => {
@@ -89,7 +120,8 @@ test('verification never awards an integration, everyone, or staff role', () => 
 });
 
 test('self-service Bulletin roles get the same safety checks and name themselves in the error', () => {
-  const role = { id: 'bulletin', managed: false, permissions: new PermissionsBitField(PermissionFlagsBits.MentionEveryone) };
+  // Since v0.4.0 a self-assigned role may not carry Mention Everyone, so this baseline uses an ordinary permission.
+  const role = { id: 'bulletin', managed: false, permissions: new PermissionsBitField(PermissionFlagsBits.EmbedLinks) };
   assert.doesNotThrow(() => assertSafeMemberRole(role, 'guild', 'Bulletin'));
   assert.throws(() => assertSafeMemberRole({ ...role, id: 'guild' }, 'guild', 'Bulletin'), { message: /^The Bulletin role must be a normal member role/ });
   assert.throws(() => assertSafeMemberRole({ ...role, managed: true }, 'guild', 'Bulletin'), { name: 'SetupError' });
@@ -124,6 +156,20 @@ test('the optional Hall connection accepts an HTTPS origin and rejects credentia
     'https://hall.example/?redirect=1', 'https://hall.example/#fragment']) {
     assert.throws(() => loadConfig({ ...environment(), WORKER_URL: value }), /WORKER_URL/);
   }
+});
+
+test('roles handed out on a click cannot ping everyone or read server insights or monetisation data', () => {
+  const role = (permission: bigint) => ({ id: 'members', managed: false,
+    permissions: new PermissionsBitField([PermissionFlagsBits.ViewChannel, permission]) });
+  assert.throws(() => assertSafeMemberRole(role(PermissionFlagsBits.MentionEveryone), 'guild', 'Minecrafter'),
+    { name: 'SetupError', message: /^Remove Mention @everyone, @here, and All Roles from the Minecrafter role/ });
+  assert.throws(() => assertSafeMemberRole(role(PermissionFlagsBits.ViewGuildInsights), 'guild'),
+    { name: 'SetupError', message: /View Server Insights/ });
+  assert.throws(() => assertSafeMemberRole(role(PermissionFlagsBits.ViewCreatorMonetizationAnalytics), 'guild', 'Bulletin'),
+    { name: 'SetupError', message: /^Remove View Creator Monetization Analytics from the Bulletin role/ });
+  // Discord's historical default member set includes Mention Everyone, so such a role is refused too.
+  assert.throws(() => assertSafeMemberRole({ ...role(0n), permissions: new PermissionsBitField(PermissionsBitField.Default) }, 'guild'),
+    { message: /Mention @everyone/ });
 });
 
 for (const name of ['PinMessages', 'BypassSlowmode'] as const) {
@@ -163,7 +209,10 @@ test('branding, persistent button ID, and package version remain consistent', ()
   assert.equal(panel.flags, MessageFlags.IsComponentsV2);
   assert.equal(BRAND_COLOR, 0x26bcc5);
   assert.equal(hasEnabledButton(panel.components.map(component => component.toJSON()), VERIFY_CUSTOM_ID), true);
-  assert.equal(VERSION, JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version);
+  const packageInfo = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(VERSION, packageInfo.version);
+  // runtime_unsupported warns on any other major, so it must follow the engines range.
+  assert.match(packageInfo.engines.node, new RegExp(`^>=${SUPPORTED_NODE_MAJOR}\\.\\d+\\.\\d+ <${SUPPORTED_NODE_MAJOR + 1}$`));
 });
 
 test('panel discovery recognises legacy rows and nested V2 buttons without matching other components', () => {
@@ -187,6 +236,7 @@ test('guild message events are enabled; message content is requested only when c
   assert.ok(options.partials?.includes(Partials.Message));
   assert.deepEqual(options.allowedMentions, { parse: [], repliedUser: false });
   assert.ok(options.makeCache);
+  assert.deepEqual(options.rest, { timeout: 10_000, retries: 1, invalidRequestWarningInterval: 500 });
 });
 
 test('intent hints cover the discord.js code, close code 4014, and the @discordjs/ws login error', () => {

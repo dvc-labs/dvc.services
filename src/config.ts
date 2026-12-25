@@ -1,7 +1,9 @@
+import { isIP } from 'node:net';
 import { resolve } from 'node:path';
 import { SetupError } from './errors.js';
 import { CHERRY_CREEK_EMOJI, DVC_EMOJI } from './version.js';
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+export type LogFormat = 'json' | 'pretty';
 
 export interface Config {
   readonly token: string;
@@ -26,7 +28,15 @@ export interface Config {
   readonly logLevel: LogLevel;
   readonly emoji: string;
   readonly cherryCreekEmoji: string;
+  // loadConfig always sets healthHost and logFormat; they are optional so hand-built test configs can omit them.
+  readonly healthHost?: string;
+  readonly logFormat?: LogFormat;
+  // Unset keeps Cherry Creek approval rows for as long as the database exists.
+  readonly approvalRetentionDays?: number;
 }
+
+const DEFAULT_HEALTH_HOST = '0.0.0.0';
+const MAX_RETENTION_DAYS = 36_500;
 
 function snowflake(env: NodeJS.ProcessEnv, key: string): string {
   const value = env[key]?.trim();
@@ -56,20 +66,49 @@ function customEmoji(env: NodeJS.ProcessEnv, key: string, fallback: string): str
   return value;
 }
 
+// Shared with healthcheck.ts, so the probe and the listener always agree on the port.
+export function parsePort(env: NodeJS.ProcessEnv): number {
+  const value = env.PORT?.trim() || '8080';
+  const port = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isInteger(port) || port < 1 || port > 65_535) {
+    throw new SetupError('PORT must be an integer between 1 and 65535.');
+  }
+  return port;
+}
+
+// An IP literal only: a hostname could resolve differently for the listener and for healthcheck.ts.
+// The default keeps container probes and published ports working; 127.0.0.1 keeps the listener on this host.
+export function parseHealthHost(env: NodeJS.ProcessEnv): string {
+  const value = env.HEALTH_HOST?.trim() || DEFAULT_HEALTH_HOST;
+  if (!isIP(value)) throw new SetupError('HEALTH_HOST must be an IP address, such as 0.0.0.0, 127.0.0.1, or ::.');
+  return value;
+}
+
+function retentionDays(env: NodeJS.ProcessEnv): number | undefined {
+  const value = env.APPROVAL_RETENTION_DAYS?.trim();
+  if (!value) return undefined;
+  const days = Number(value);
+  if (!/^\d+$/.test(value) || days < 1 || days > MAX_RETENTION_DAYS) {
+    throw new SetupError(`APPROVAL_RETENTION_DAYS must be a whole number of days from 1 to ${MAX_RETENTION_DAYS}, or empty.`);
+  }
+  return days;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const token = env.DISCORD_TOKEN?.trim();
   if (!token || /\s/.test(token) || token.startsWith('Bot ')) {
     throw new SetupError('DISCORD_TOKEN must contain the bot token, without a Bot prefix or spaces.');
   }
-  const portValue = env.PORT?.trim() || '8080';
-  const port = Number(portValue);
-  if (!/^\d+$/.test(portValue) || !Number.isInteger(port) || port < 1 || port > 65_535) {
-    throw new SetupError('PORT must be an integer between 1 and 65535.');
-  }
+  const port = parsePort(env);
   const logLevel = env.LOG_LEVEL?.trim() || 'info';
   if (!['debug', 'info', 'warn', 'error'].includes(logLevel)) {
     throw new SetupError('LOG_LEVEL must be debug, info, warn, or error.');
   }
+  const logFormat = env.LOG_FORMAT?.trim() || 'json';
+  if (logFormat !== 'json' && logFormat !== 'pretty') {
+    throw new SetupError('LOG_FORMAT must be json or pretty.');
+  }
+  const approvalRetentionDays = retentionDays(env);
   const messageLogContent = env.MESSAGE_LOG_CONTENT?.trim().toLowerCase() || 'true';
   if (messageLogContent !== 'true' && messageLogContent !== 'false') {
     throw new SetupError('MESSAGE_LOG_CONTENT must be true or false.');
@@ -94,7 +133,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     hallWorkerUrl: workerOrigin(env.WORKER_URL?.trim()),
     hallApiKey: env.HALLAI_API_KEY?.trim() || undefined,
     port,
+    healthHost: parseHealthHost(env),
     logLevel: logLevel as LogLevel,
+    logFormat,
+    ...(approvalRetentionDays === undefined ? {} : { approvalRetentionDays }),
     emoji: customEmoji(env, 'DVC_EMOJI', DVC_EMOJI),
     cherryCreekEmoji: customEmoji(env, 'CHERRY_CREEK_EMOJI', CHERRY_CREEK_EMOJI),
   };

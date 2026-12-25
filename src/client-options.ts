@@ -43,6 +43,7 @@ export function clientOptions(messageLogContent = true): ClientOptions {
       UserManager: { maxSize: 1_000, keepOverLimit: user => user.id === user.client.user.id },
       PresenceManager: 1_000,
     }),
-    rest: { timeout: 10_000, retries: 1 },
+    // Warn every 500 failed (401, 403, 429) requests: Discord blocks the bot's IP at 10,000 within 10 minutes.
+    rest: { timeout: 10_000, retries: 1, invalidRequestWarningInterval: 500 },
   };
 }
