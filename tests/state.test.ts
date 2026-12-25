@@ -125,6 +125,27 @@ test('a state path that is not a regular file is refused', t => {
     && /DATA_DIR is a writable persistent directory/.test(error.message));
 });
 
+test('cancelling an approval removes it with or without a recorded grant, but never one whose announcement was recorded', t => {
+  const state = new BotState(dataDir(t));
+  try {
+    const unconfirmed = approval('900000000000000001', 1);
+    const confirmed = approval('900000000000000002', 1);
+    const announced = approval('900000000000000003', 1);
+    state.begin(unconfirmed);
+    state.begin(confirmed); state.confirmRole(confirmed);
+    state.begin(announced); state.confirmRole(announced); state.recordNotice(announced, '900000000000000013');
+    state.cancelApproval(unconfirmed);
+    state.cancelApproval(confirmed);
+    assert.equal(state.get(unconfirmed), undefined);
+    assert.equal(state.get(confirmed), undefined);
+    for (const key of [announced, confirmed]) {
+      assert.throws(() => state.cancelApproval(key), /Unannounced approval record missing/, key.requestId);
+    }
+    assert.equal(state.get(announced)?.announcementId, '900000000000000013');
+    assert.equal(state.stats().approvals, 1);
+  } finally { state.close(); }
+});
+
 test('stats report counts only, and the purge removes completed approvals past the cutoff and nothing else', t => {
   const state = new BotState(dataDir(t));
   try {

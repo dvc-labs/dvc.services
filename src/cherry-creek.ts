@@ -29,11 +29,12 @@ const INDEX_BUDGET_MS = 5 * 60_000;
 const INDEX_MAX_PAGES = 1_000;
 
 interface CherryRequest { applicantId: string; username: string }
+// Membership and one role from a single fresh read: 'left' when the user is no longer in the server.
+export type RoleStatus = 'held' | 'missing' | 'left';
 export interface MinecrafterGateway {
   readonly roleId: string;
   prepareAward(userId: string): Promise<() => Promise<void>>;
-  hasRole(userId: string, roleId: string): Promise<boolean>;
-  isMember(userId: string): Promise<boolean>;
+  roleStatus(userId: string, roleId: string): Promise<RoleStatus>;
   // The first ordinary role (@everyone, verification, Bulletin or Minecrafter) that can view MOD_CHANNEL_ID, if any.
   moderationChannelViewer(): string | undefined;
 }
@@ -390,42 +391,48 @@ export class CherryCreek {
           return;
         }
         if (action.decision === 'declined' && existing) {
-          let roleHeld = existing.roleConfirmed;
-          if (!roleHeld) {
-            try { roleHeld = await this.minecrafter.hasRole(existing.applicantId, existing.roleId); }
-            catch (error) {
-              this.logRoleFailure(interaction, existing, 'decline_check_failed', error);
-              await this.reply(interaction, 'Could not check Minecrafter',
-                'Discord did not confirm the applicant’s roles. Try Decline again in a moment.');
-              return;
-            }
-          }
-          if (roleHeld) {
-            this.reviewConflict(actorId, action.applicantId, messageId, 'role_already_held');
-            await this.reply(interaction, 'Approval cannot be declined',
-              'Minecrafter was already granted or is already held. Use Accept to close the request, '
-              + 'or ask the server owner to remove the role and the Paper whitelist entry first.');
+          // Read live even after a recorded grant: once the role is gone (removed by hand, or the applicant left),
+          // nothing is left to undo in Discord, so Decline can close the request.
+          let status: RoleStatus;
+          try { status = await this.minecrafter.roleStatus(existing.applicantId, existing.roleId); }
+          catch (error) {
+            this.logRoleFailure(interaction, existing, 'decline_check_failed', error);
+            await this.reply(interaction, 'Could not check Minecrafter',
+              'Discord did not confirm the applicant’s roles. Try Decline again in a moment.');
             return;
           }
-          persist('cancelUnconfirmed', () => this.store.cancelUnconfirmed(key));
+          if (status === 'held') {
+            this.reviewConflict(actorId, action.applicantId, messageId, 'role_already_held');
+            await this.reply(interaction, 'Approval cannot be declined',
+              'The applicant holds Minecrafter. Use Accept to close the request, '
+              + 'or ask the server owner to remove that role, then click Decline again.');
+            return;
+          }
+          persist('cancelApproval', () => this.store.cancelApproval(key));
         }
         if (action.decision === 'accepted') {
           const next = existing ?? { ...key, applicantId: action.applicantId, moderatorId: actorId,
             roleId: this.minecrafter.roleId, approvedAt: this.now() };
           approval = next;
+          let skipGrant = false;
           if (existing?.roleConfirmed) {
-            // The grant is already recorded, so only the card and the notice are left. Eligibility no longer matters:
-            // checking it again would leave the request stuck once the applicant leaves or loses access.
-            try { applicantLeft = !await this.minecrafter.isMember(action.applicantId); }
+            let status: RoleStatus;
+            try { status = await this.minecrafter.roleStatus(action.applicantId, existing.roleId); }
             catch (error) {
               this.audit.record({ event: 'cherry_applicant_check_failed', title: 'Cherry Creek applicant could not be checked',
                 outcome: 'membership_unconfirmed', actorId, targetUserId: action.applicantId, channelId: this.mod.id,
                 discord: false, level: 'warn', detail: errorSummary(error), consoleFields: { requestMessageId: messageId } });
               await this.reply(interaction, 'Could not check applicant',
-                'Discord did not confirm whether the applicant is still in dvc.labs. Try Accept again in a moment.');
+                'Discord did not confirm the applicant’s membership and roles. Try Accept again in a moment.');
               return;
             }
-          } else {
+            applicantLeft = status === 'left';
+            // While the recorded role is still held, only the card and the notice are left, and eligibility is not
+            // checked again: that would leave the request stuck once the applicant loses access. A role lost since
+            // (the applicant left and rejoined, or it was removed by hand) is granted again only through the gate below.
+            skipGrant = status !== 'missing';
+          }
+          if (!skipGrant) {
             let grant: () => Promise<void>;
             try { grant = await this.minecrafter.prepareAward(action.applicantId); }
             catch (error) {
@@ -433,8 +440,10 @@ export class CherryCreek {
                 this.audit.record({ event: 'cherry_applicant_ineligible', title: 'Cherry Creek applicant not eligible',
                   outcome: 'applicant_' + error.reason, actorId, targetUserId: action.applicantId, roleId: next.roleId,
                   channelId: this.mod.id, priority: 'important', fields: [this.requestLink(messageId)] });
+                // The card stays open; Decline can close it while a fresh read shows the role is not held.
                 await this.reply(interaction, 'Applicant could not be approved',
-                  (error.reason === 'left' ? 'The applicant left dvc.labs.' : 'The applicant no longer has access to dvc.labs.')
+                  (existing?.roleConfirmed ? 'Minecrafter was granted earlier but is no longer held; it was not granted again and nothing was announced. ' : '')
+                  + (error.reason === 'left' ? 'The applicant left dvc.labs.' : 'The applicant no longer has access to dvc.labs.')
                   + ' Use Decline to close the request, or Accept again once they have access.');
                 return;
               }

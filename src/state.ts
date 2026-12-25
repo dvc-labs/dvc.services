@@ -16,7 +16,7 @@ export interface CherryApproval extends ApprovalKey {
 export interface CherryApprovalStore {
   get(key: ApprovalKey): SavedCherryApproval | undefined;
   begin(approval: CherryApproval): void;
-  cancelUnconfirmed(key: ApprovalKey): void;
+  cancelApproval(key: ApprovalKey): void;
   confirmRole(key: ApprovalKey): void;
   recordNotice(key: ApprovalKey, messageId: string): void;
 }
@@ -159,11 +159,13 @@ export class BotState implements CherryStore {
     ).run(approval.guildId, approval.requestId, approval.applicantId, approval.moderatorId, approval.roleId, approval.approvedAt);
   }
 
-  cancelUnconfirmed(key: ApprovalKey): void {
+  // For Decline, which first reads from Discord that the applicant does not hold the role, so a recorded grant that
+  // was since removed can be closed too. A row whose announcement was recorded is never removed here.
+  cancelApproval(key: ApprovalKey): void {
     const { changes } = this.db.prepare(
-      'DELETE FROM cherry_approvals WHERE guild_id = ? AND request_id = ? AND role_confirmed = 0 AND announcement_id IS NULL',
+      'DELETE FROM cherry_approvals WHERE guild_id = ? AND request_id = ? AND announcement_id IS NULL',
     ).run(key.guildId, key.requestId);
-    if (changes !== 1) throw new Error('Unconfirmed approval record missing');
+    if (changes !== 1) throw new Error('Unannounced approval record missing');
   }
 
   confirmRole(key: ApprovalKey): void {

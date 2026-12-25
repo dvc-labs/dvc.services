@@ -42,7 +42,7 @@ function fixture() {
   const permissions = new PermissionsBitField([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory]);
   const options = {
     failAnnouncement: false, failDecision: false, failReceipt: false, failRole: false, failRoleCheck: false,
-    applicantCanReceiveRole: true, applicantPresent: true, failMemberCheck: false, grantWithoutResponse: false,
+    applicantCanReceiveRole: true, applicantPresent: true, grantWithoutResponse: false,
     missingMessageThrows: false, preflightError: undefined as Error | undefined, moderationViewer: undefined as string | undefined,
     async beforeEdit() {}, async beforeAnnounce() {}, async beforeHistory() {}, async beforeSend() {},
   };
@@ -92,6 +92,7 @@ function fixture() {
   } };
   const roleWrites: string[] = [];
   const awardChecks: string[] = [];
+  const roleReads: string[] = [];
   const minecrafter = {
     roleId: MINECRAFTER_ROLE,
     prepareAward: async (id: string) => {
@@ -108,15 +109,12 @@ function fixture() {
         }
       };
     },
-    hasRole: async (id: string, roleId: string) => {
+    // Leaving drops every role, as in Discord; clearing roleWrites stands for a role removed by hand.
+    roleStatus: async (id: string, roleId: string) => {
       assert.equal(roleId, MINECRAFTER_ROLE);
+      roleReads.push(id);
       if (options.failRoleCheck) throw new Error('private REST details');
-      return options.applicantPresent && roleWrites.includes(id);
-    },
-    isMember: async (id: string) => {
-      assert.equal(id, APPLICANT);
-      if (options.failMemberCheck) throw new Error('private REST details');
-      return options.applicantPresent;
+      return !options.applicantPresent ? 'left' as const : roleWrites.includes(id) ? 'held' as const : 'missing' as const;
     },
     moderationChannelViewer: () => options.moderationViewer,
   };
@@ -145,8 +143,8 @@ function fixture() {
     mark: key => { markers.add(key); },
     get: key => records.get(key.requestId),
     begin: approval => { records.set(approval.requestId, { ...approval, roleConfirmed: false, announcementId: null }); },
-    cancelUnconfirmed: key => {
-      assert.equal(records.get(key.requestId)?.roleConfirmed, false);
+    cancelApproval: key => {
+      assert.equal(records.get(key.requestId)?.announcementId, null);
       records.delete(key.requestId);
     },
     confirmRole: key => { records.get(key.requestId)!.roleConfirmed = true; },
@@ -180,7 +178,7 @@ function fixture() {
     return r;
   }
   return { service, freshService, modPosts, announcements, edits, interaction, reviewer, audit, auditEvents, consoleLogs, log, roleWrites,
-    awardChecks, approvals,
+    awardChecks, roleReads, approvals,
     config, options, message, history, historyReads, singleReads, permissions, openRequests, requestChannels, requestTimes, markers,
     now: () => now,
     indexed: () => { markers.add('cherry_requests_indexed:' + config.guildId + ':' + MOD); },
@@ -424,23 +422,29 @@ test('Decline can close a saved but unsuccessful approval after restart and remo
   } finally { restarted.close(); }
 });
 
-test('Decline leaves an approval open when the grant was confirmed, the role is held, or Discord cannot confirm its absence', async () => {
+test('Decline leaves an approval open while the role is held, recorded or not, or Discord cannot confirm its absence', async () => {
   for (const condition of ['confirmed', 'lost_response', 'lookup_failed']) {
     const f = fixture(); await f.submit();
     f.options.failDecision = condition === 'confirmed';
     f.options.grantWithoutResponse = condition === 'lost_response';
     f.options.failRole = condition === 'lookup_failed';
     await f.service.review(f.reviewer().button, f.config.applicationId);
-    if (condition === 'confirmed') f.roleWrites.length = 0; // A recorded grant stays protected even after later removal.
     f.options.failDecision = false;
     f.options.failRoleCheck = condition === 'lookup_failed';
     const decline = f.reviewer(); decline.raw.customId = BUTTON.replace('accepted', 'declined');
     await f.service.review(decline.button, f.config.applicationId);
-    assert.match(messageText(decline.replies.at(-1)), condition === 'lookup_failed'
-      ? /Could not check Minecrafter/ : /Approval cannot be declined/);
+    assert.match(messageText(decline.replies.at(-1)), condition === 'lookup_failed' ? /Could not check Minecrafter/
+      : /Approval cannot be declined[\s\S]*The applicant holds Minecrafter\. Use Accept to close the request, or ask the server owner to remove that role, then click Decline again\./);
     assert.equal(f.approvals.get({ guildId: f.config.guildId, requestId: MESSAGE })?.roleConfirmed, condition === 'confirmed');
     assert.deepEqual(f.edits, [], condition);
     assert.deepEqual(f.announcements, [], condition);
+    if (condition === 'lookup_failed') continue;
+    // The first half of the advice works whether or not the grant was recorded; the removal half has its own test.
+    const accept = f.reviewer();
+    await f.service.review(accept.button, f.config.applicationId);
+    assert.match(messageText(accept.replies.at(-1)), /Request accepted/, condition);
+    assert.equal(f.announcements.length, 1, condition);
+    assert.deepEqual(f.roleWrites, [APPLICANT], condition);
   }
 });
 
@@ -742,10 +746,6 @@ test('a recorded role grant lets Accept close the card after the applicant leave
   assert.equal(f.approvals.get(KEY)?.roleConfirmed, true);
   f.options.failDecision = false;
   f.options.applicantPresent = false;
-  // Decline cannot undo a granted role, and now points to Accept instead of a dead end.
-  const declined = f.reviewer(); declined.raw.customId = BUTTON.replace('accepted', 'declined');
-  await f.service.review(declined.button, f.config.applicationId);
-  assert.match(messageText(declined.replies.at(-1)), /Approval cannot be declined[\s\S]*Use Accept to close the request/);
   const accept = f.reviewer();
   await f.service.review(accept.button, f.config.applicationId);
   await f.audit.flush();
@@ -758,20 +758,19 @@ test('a recorded role grant lets Accept close the card after the applicant leave
   assert.ok(!JSON.stringify(f.edits[0]).includes(BUTTON));
   assert.equal(f.openRequests.size, 0);
   assert.deepEqual(f.auditEvents.map(e => e.event).sort(), ['cherry_notice_skipped', 'cherry_request_reviewed',
-    'cherry_request_submitted', 'cherry_review_conflict', 'cherry_review_failed']);
-  assert.equal(f.auditEvents.find(e => e.event === 'cherry_review_conflict')?.outcome, 'role_already_held');
+    'cherry_request_submitted', 'cherry_review_failed']);
   const stale = f.reviewer();
   await f.service.review(stale.button, f.config.applicationId);
   assert.match(messageText(stale.replies.at(-1)), /Request already closed/);
 });
 
-test('a recorded role grant is not re-checked, and a failed membership check leaves the card open', async () => {
+test('a recorded role grant that is still held is not re-checked, and a failed lookup leaves the card open', async () => {
   const f = fixture(); await f.submit();
   f.options.failDecision = true;
   await f.service.review(f.reviewer().button, f.config.applicationId);
   f.options.failDecision = false;
   f.options.applicantCanReceiveRole = false;
-  f.options.failMemberCheck = true;
+  f.options.failRoleCheck = true;
   const unchecked = f.reviewer();
   await f.service.review(unchecked.button, f.config.applicationId);
   assert.match(messageText(unchecked.replies.at(-1)), /Could not check applicant/);
@@ -780,12 +779,106 @@ test('a recorded role grant is not re-checked, and a failed membership check lea
   assert.equal(failed?.level, 'warn');
   assert.equal(failed?.requestMessageId, MESSAGE);
   assert.ok(!f.log.raw.join('\n').includes('private REST details'));
-  f.options.failMemberCheck = false;
-  await f.service.review(f.reviewer().button, f.config.applicationId);
-  // Still a member but no longer verified: the recorded grant stands, so the applicant is welcomed.
+  f.options.failRoleCheck = false;
+  const accept = f.reviewer();
+  await f.service.review(accept.button, f.config.applicationId);
+  // Still a member holding Minecrafter but no longer verified: the recorded grant stands, so the applicant is welcomed.
   assert.deepEqual(f.awardChecks, [APPLICANT]);
   assert.equal(f.announcements.length, 1);
   assert.equal(f.approvals.get(KEY)?.announcementId, ANNOUNCEMENT);
+  assert.match(messageText(accept.replies.at(-1)), /Request accepted[\s\S]*The Minecrafter role is set/);
+});
+
+// The first Accept grants and records the role, but the card edit fails, so the card keeps its buttons.
+async function recordedGrant(f: Fixture, store?: CherryStore): Promise<CherryCreek> {
+  const service = store ? f.freshService(store) : f.service;
+  f.options.failDecision = true;
+  const first = f.reviewer();
+  await service.review(first.button, f.config.applicationId);
+  f.options.failDecision = false;
+  assert.match(messageText(first.replies.at(-1)), /Review not confirmed/);
+  assert.equal((store ?? f.approvals).get(KEY)?.roleConfirmed, true);
+  assert.deepEqual(f.roleWrites, [APPLICANT]);
+  return service;
+}
+
+const declineButton = (f: Fixture) => {
+  const r = f.reviewer(); r.raw.customId = BUTTON.replace('accepted', 'declined');
+  return r;
+};
+
+test('Accept on a recorded grant whose role was lost checks access again, grants it, then announces', async () => {
+  const f = fixture(); await f.submit();
+  await recordedGrant(f);
+  // The applicant left, rejoined and verified again; Discord dropped Minecrafter on the way out.
+  f.roleWrites.length = 0;
+  f.options.beforeAnnounce = async () => { assert.deepEqual(f.roleWrites, [APPLICANT]); };
+  const accept = f.reviewer();
+  await f.service.review(accept.button, f.config.applicationId);
+  assert.deepEqual(f.roleReads, [APPLICANT]);
+  assert.deepEqual(f.awardChecks, [APPLICANT, APPLICANT]);
+  assert.deepEqual(f.roleWrites, [APPLICANT]);
+  assert.equal(f.announcements.length, 1);
+  assert.equal(f.approvals.get(KEY)?.announcementId, ANNOUNCEMENT);
+  assert.match(messageText(accept.replies.at(-1)), /Request accepted[\s\S]*The Minecrafter role is set/);
+});
+
+test('Accept on a recorded grant whose role was lost never re-grants or announces to an applicant without access', async () => {
+  const f = fixture(); f.indexed(); await f.submit();
+  await recordedGrant(f);
+  // Rejoined without verifying again.
+  f.roleWrites.length = 0;
+  f.options.applicantCanReceiveRole = false;
+  const accept = f.reviewer();
+  await f.service.review(accept.button, f.config.applicationId);
+  await f.audit.flush();
+  const reply = messageText(accept.replies.at(-1));
+  assert.match(reply, /Applicant could not be approved[\s\S]*Minecrafter was granted earlier but is no longer held; it was not granted again and nothing was announced\. The applicant no longer has access to dvc\.labs\. Use Decline/);
+  assert.ok(!reply.includes('role is set'));
+  assert.deepEqual(f.awardChecks, [APPLICANT, APPLICANT]);
+  assert.deepEqual(f.roleWrites, []);
+  assert.deepEqual(f.announcements, []);
+  assert.deepEqual(f.edits, []);
+  assert.equal(f.openRequests.size, 1);
+  assert.equal(f.auditEvents.find(e => e.event === 'cherry_applicant_ineligible')?.outcome, 'applicant_no_access');
+  // The advice holds: Decline closes the request without a role or a notice.
+  const decline = declineButton(f);
+  await f.service.review(decline.button, f.config.applicationId);
+  assert.match(messageText(decline.replies.at(-1)), /Request declined/);
+  assert.match(messageText(f.edits[0]), /Declined/);
+  assert.equal(f.approvals.get(KEY), undefined);
+  assert.deepEqual(f.roleWrites, []);
+  assert.deepEqual(f.announcements, []);
+});
+
+test('Decline closes a recorded approval once Minecrafter is gone and deletes only that unannounced row', async t => {
+  for (const change of ['removed', 'left'] as const) {
+    const dir = mkdtempSync(join(tmpdir(), 'dvc-cherry-revoked-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const f = fixture(); await f.submit();
+    const state = new BotState(dir);
+    try {
+      const announced = { ...KEY, requestId: ANNOUNCEMENT };
+      state.begin({ ...announced, applicantId: APPLICANT, moderatorId: MODERATOR, roleId: MINECRAFTER_ROLE, approvedAt: 1 });
+      state.confirmRole(announced);
+      state.recordNotice(announced, '999999999999999994');
+      const service = await recordedGrant(f, state);
+      // The server owner removed the role, or the applicant left, which drops every role.
+      if (change === 'removed') f.roleWrites.length = 0;
+      else f.options.applicantPresent = false;
+      const decline = declineButton(f);
+      await service.review(decline.button, f.config.applicationId);
+      await f.audit.flush();
+      assert.match(messageText(decline.replies.at(-1)), /Request declined[\s\S]*remove it there too/, change);
+      assert.equal(f.edits.length, 1, change);
+      assert.match(messageText(f.edits[0]), /Declined/, change);
+      assert.ok(!JSON.stringify(f.edits[0]).includes(BUTTON), change);
+      assert.equal(state.get(KEY), undefined, change);
+      assert.equal(state.get(announced)?.announcementId, '999999999999999994', change);
+      assert.deepEqual(f.announcements, [], change);
+      assert.ok(!f.auditEvents.some(e => e.event === 'cherry_review_conflict'), change);
+    } finally { state.close(); }
+  }
 });
 
 test('a second moderator who completes an Accept is credited, and the first stays as the approver', async () => {

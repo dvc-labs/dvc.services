@@ -7,7 +7,7 @@ import type { BulletinGateway } from './bulletin.js';
 import { assertSafeMemberRole, BULLETIN_JOIN_REASON, BULLETIN_LEAVE_REASON, BULLETIN_PANEL_BUTTON, hasEnabledButton, hasMatchingButton,
   MINECRAFTER_ROLE_REASON, serverAccessRole, VERIFICATION_AUDIT_REASON, VERIFY_CUSTOM_ID, type AccessRoles } from './policy.js';
 import { verificationPanel } from './ui.js';
-import { ApplicantIneligibleError, type MinecrafterGateway } from './cherry-creek.js';
+import { ApplicantIneligibleError, type MinecrafterGateway, type RoleStatus } from './cherry-creek.js';
 import type { VerificationGateway } from './verification.js';
 
 function hasErrorCode(error: unknown, ...codes: readonly (number | string)[]): boolean {
@@ -128,12 +128,9 @@ export class DiscordMinecrafterGateway implements MinecrafterGateway {
     };
   }
 
-  async hasRole(userId: string, roleId: string): Promise<boolean> {
-    return (await this.readMember(userId))?.roles.includes(roleId) ?? false;
-  }
-
-  async isMember(userId: string): Promise<boolean> {
-    return (await this.readMember(userId)) !== null;
+  async roleStatus(userId: string, roleId: string): Promise<RoleStatus> {
+    const member = await this.readMember(userId);
+    return !member ? 'left' : member.roles.includes(roleId) ? 'held' : 'missing';
   }
 }
 

@@ -227,6 +227,7 @@ test('Minecrafter is awarded once to the eligible applicant and cannot grant acc
   f.hierarchy.clear();
   const grant = await gateway.prepareAward(userId);
   assert.deepEqual(writes, []);
+  assert.equal(await gateway.roleStatus(userId, roleId), 'missing');
   await grant();
   await (await gateway.prepareAward(userId))();
   member.pending = true;
@@ -234,16 +235,16 @@ test('Minecrafter is awarded once to the eligible applicant and cannot grant acc
   member.pending = false;
   memberRoles.delete(f.config.verificationRoleId);
   await assert.rejects(gateway.prepareAward(userId), /must still have access/);
-  assert.equal(await gateway.hasRole(userId, roleId), true);
+  assert.equal(await gateway.roleStatus(userId, roleId), 'held');
   // A stale guild role cache must not hide a held role during recovery.
   f.roles.delete(roleId);
-  assert.equal(await gateway.hasRole(userId, roleId), true);
+  assert.equal(await gateway.roleStatus(userId, roleId), 'held');
   lookupError = Object.assign(new Error('Unknown member'), { code: RESTJSONErrorCodes.UnknownMember, status: 404 });
-  assert.equal(await gateway.hasRole(userId, roleId), false);
+  assert.equal(await gateway.roleStatus(userId, roleId), 'left');
   f.roles.set(roleId, role);
   await assert.rejects(gateway.prepareAward(userId), /must still have access/);
   lookupError = Object.assign(new Error('Missing access'), { code: RESTJSONErrorCodes.MissingAccess, status: 403 });
-  await assert.rejects(gateway.hasRole(userId, roleId), { code: RESTJSONErrorCodes.MissingAccess });
+  await assert.rejects(gateway.roleStatus(userId, roleId), { code: RESTJSONErrorCodes.MissingAccess });
   assert.deepEqual(writes, [{ user: userId, role: roleId, reason: MINECRAFTER_ROLE_REASON }]);
 });
 
@@ -368,7 +369,7 @@ test('the moderation channel check names any ordinary role that can view it, rea
   assert.equal(gateway.moderationChannelViewer(), undefined);
 });
 
-test('Minecrafter eligibility failures say why, and membership is read fresh from Discord', async () => {
+test('Minecrafter eligibility failures say why, and membership and the role are read fresh from Discord', async () => {
   const f = preflightFixture();
   const roleId = '999999999999999999';
   const userId = '888888888888888888';
@@ -389,13 +390,14 @@ test('Minecrafter eligibility failures say why, and membership is read fresh fro
   await assert.rejects(gateway.prepareAward(userId), ineligible('no_access'));
   member = { roles: [f.config.verificationRoleId], user: { bot: false }, pending: true };
   await assert.rejects(gateway.prepareAward(userId), ineligible('pending'));
-  assert.equal(await gateway.isMember(userId), true);
+  // A member who lacks the role is 'missing', whatever their access; only Unknown Member means 'left'.
+  assert.equal(await gateway.roleStatus(userId, roleId), 'missing');
   member = discordError(RESTJSONErrorCodes.UnknownMember, 404);
   await assert.rejects(gateway.prepareAward(userId), ineligible('left'));
-  assert.equal(await gateway.isMember(userId), false);
+  assert.equal(await gateway.roleStatus(userId, roleId), 'left');
   const outage = discordError(RESTJSONErrorCodes.MissingAccess, 403);
   member = outage;
-  await assert.rejects(gateway.isMember(userId), (error: unknown) => error === outage);
+  await assert.rejects(gateway.roleStatus(userId, roleId), (error: unknown) => error === outage);
   // A setup fault is not an ineligible applicant.
   f.hierarchy.set(roleId, 0);
   await assert.rejects(gateway.prepareAward(userId), (error: unknown) => error instanceof SetupError
