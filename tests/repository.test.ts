@@ -432,8 +432,10 @@ test('compose.yaml publishes no port, names no address, and restarts the bot thr
 
 test('compose.yaml gives shutdown longer than the forced exit and the same DATA_DIR as the image', () => {
   const bot = services().bot!;
-  const forced = /const forcedExit = setTimeout\([\s\S]*?\},\s*([\d_]+)\)/.exec(read('src/index.ts'))?.[1];
-  assert.ok(forced, 'src/index.ts no longer has a forcedExit timer');
+  // The bound after which shutdown forces its exit: inline in the timer, or as a SHUTDOWN_FORCE_MS constant.
+  const bound = /(?:const forcedExit = setTimeout\([\s\S]*?\},|const SHUTDOWN_FORCE_MS =)\s*([\d_]+)/;
+  const forced = ['src/index.ts', 'src/lifecycle.ts'].map(file => bound.exec(read(file))?.[1]).find(Boolean);
+  assert.ok(forced, 'no forced-exit bound found in src/index.ts or src/lifecycle.ts');
   assert.ok(Number(/^(\d+)s$/.exec(bot.stop_grace_period ?? '')?.[1]) * 1000 > Number(forced.replaceAll('_', '')));
   assert.equal(bot.env_file, '.env');
   assert.deepEqual(bot.environment, { DATA_DIR: '/data' });
