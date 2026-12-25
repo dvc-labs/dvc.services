@@ -3,10 +3,10 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import test from 'node:test';
 import { GatewayIntentBits, IntentsBitField, MessageFlags, Partials, PermissionFlagsBits, PermissionsBitField } from 'discord.js';
-import { REQUIRED_GATEWAY_INTENTS, clientOptions, intentFailureHint } from '../src/client-options.js';
+import { REQUIRED_GATEWAY_INTENTS, clientOptions, gatewayFailureHint } from '../src/client-options.js';
 import { commands } from '../src/commands.js';
 import { loadConfig } from '../src/config.js';
-import { errorSummary } from '../src/logger.js';
+import { errorFrames, errorSummary } from '../src/logger.js';
 import { assertSafeMemberRole, Cooldown, hasEnabledButton, isTrustedVerificationButton, VERIFY_CUSTOM_ID } from '../src/policy.js';
 import { verificationPanel } from '../src/ui.js';
 import { BRAND_COLOR, CHERRY_CREEK_EMOJI, VERSION } from '../src/version.js';
@@ -189,13 +189,22 @@ test('guild message events are enabled; message content is requested only when c
   assert.ok(options.makeCache);
 });
 
-test('login hints are limited to DisallowedIntents errors and close code 4014', () => {
-  for (const code of ['DisallowedIntents', 4014]) {
-    assert.match(intentFailureHint({ code })!, /Server Members and Presence.*Enable Message Content/);
-    assert.doesNotMatch(intentFailureHint({ code }, false)!, /Message Content/);
+test('intent hints cover the discord.js code, close code 4014, and the @discordjs/ws login error', () => {
+  for (const error of [{ code: 'DisallowedIntents' }, { code: 4014 }, new Error('Used disallowed intents')]) {
+    assert.match(gatewayFailureHint(error)!, /Server Members and Presence.*Enable Message Content/);
+    assert.doesNotMatch(gatewayFailureHint(error, false)!, /Message Content/);
   }
-  for (const error of [{ code: 'TokenInvalid' }, { code: 4004 }, new Error('Used disallowed intents'), null, 'secret']) {
-    assert.equal(intentFailureHint(error), undefined);
+});
+
+test('token, invalid-intent, and session-limit failures get their own hint; other errors get none', () => {
+  for (const error of [{ code: 'TokenInvalid' }, { code: 4004 }, new Error('Authentication failed')]) {
+    assert.match(gatewayFailureHint(error)!, /DISCORD_TOKEN/);
+  }
+  for (const error of [{ code: 4013 }, new Error('Used invalid intents')]) assert.match(gatewayFailureHint(error)!, /intents/);
+  assert.match(gatewayFailureHint(new Error('Not enough sessions remaining to spawn 1 shards; only 0 remaining'))!,
+    /session-start limit/);
+  for (const error of [{ code: 4000 }, { code: 'ECONNRESET' }, new Error('secret text'), null, 'secret']) {
+    assert.equal(gatewayFailureHint(error), undefined);
   }
 });
 
@@ -226,4 +235,43 @@ test('error diagnostics exclude tokens, request data, and raw error text', () =>
   });
   assert.equal(errorSummary(error), 'DiscordAPIError code=50013 status=403');
   assert.equal(errorSummary({ token: 'secret' }), 'UnknownError');
+});
+
+test('error summaries keep the type and codes of discord.js, REST, Node and SQLite errors, never their text', () => {
+  // @discordjs/rest names API errors without a space, e.g. 'DiscordAPIError[10003]'.
+  const api = Object.assign(new Error('Unknown Channel https://discord.com/api/webhooks/1/secret-token'), { code: 10003, status: 404 });
+  Object.defineProperty(api, 'name', { get: () => 'DiscordAPIError[10003]' });
+  assert.equal(errorSummary(api), 'DiscordAPIError code=10003 status=404');
+  const djs = Object.assign(new Error('An invalid token was provided.'), { code: 'TokenInvalid' });
+  djs.name = 'DiscordjsError [TokenInvalid]';
+  assert.equal(errorSummary(djs), 'DiscordjsError code=TokenInvalid');
+  assert.equal(errorSummary(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })), 'Error code=ECONNRESET');
+  assert.equal(errorSummary(Object.assign(new Error('database is locked'), { code: 'ERR_SQLITE_ERROR', errcode: 5 })),
+    'Error code=ERR_SQLITE_ERROR errcode=5');
+  assert.equal(errorSummary(Object.assign(new Error('x'), { code: 'not a code; secret' })), 'Error');
+  const odd = new Error('x'); odd.name = 'Name with <spaces> and secret';
+  assert.equal(errorSummary(odd), 'Error');
+  // The type survives brackets that are not plain codes; the bracket text itself is never logged.
+  const limited = new Error('x'); limited.name = 'RateLimitError[/channels/:id/messages]';
+  assert.equal(errorSummary(limited), 'RateLimitError');
+  const oauth = Object.assign(new Error('x'), { status: 400 });
+  Object.defineProperty(oauth, 'name', { get: () => 'DiscordAPIError[invalid-request]' });
+  assert.equal(errorSummary(oauth), 'DiscordAPIError status=400');
+  assert.equal(errorFrames(limited), undefined);
+});
+
+test('stack frames keep only "at" lines and are withheld for Discord API errors', () => {
+  const own = new TypeError('message with secret-value\nsecond line with secret-value');
+  const frames = errorFrames(own)!;
+  assert.match(frames, /^at /);
+  assert.ok(!frames.includes('secret-value'));
+  const api = new Error('https://discord.com/api/interactions/1/secret-token/callback');
+  Object.defineProperty(api, 'name', { get: () => 'DiscordAPIError[10062]' });
+  assert.equal(errorFrames(api), undefined);
+  assert.equal(errorFrames('not an error'), undefined);
+  // An indented 'at …' line inside the message is not a frame: only the trailing run of locations is kept.
+  const sneaky = new Error('first line\n    at secret-value (file:///x.js:1:1)\nthird line');
+  const kept = errorFrames(sneaky)!;
+  assert.ok(!kept.includes('secret-value'));
+  assert.match(kept, /^at /);
 });

@@ -6,9 +6,9 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
     ignore:
-      # Keep compile-time Node APIs aligned with the supported Node 24 runtime.
+      # Keep compile-time Node APIs aligned with the supported Node 26 runtime.
       - dependency-name: '@types/node'
-        versions: ['>=25']
+        versions: ['>=27']
     groups:
       development-dependencies:
         dependency-type: development

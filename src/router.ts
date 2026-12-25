@@ -257,6 +257,8 @@ export class InteractionRouter {
           discord: !['ask', 'cherrycreek'].includes(interaction.commandName)
             && outcome !== 'cooldown' && outcome !== 'rate_limited',
           priority: outcome === 'error' ? 'critical' : 'routine',
+          // interaction_failed already carries the error line for this failure.
+          ...(outcome === 'error' ? { level: 'warn' as const } : {}),
           ...(targetUserId ? { targetUserId } : {}),
           ...(detail ? { detail } : {}) });
       }
@@ -359,7 +361,7 @@ export class InteractionRouter {
       await this.respond(interaction, 'Context could not be cleared', this.hallErrorMessage(error));
     } finally {
       this.deps.audit.record({ event: 'hall_context_reset', title: 'Hall context reset', outcome, userId: interaction.user.id,
-        channelId: interaction.channelId, discord: false });
+        channelId: interaction.channelId, discord: false, ...(outcome === 'error' ? { level: 'warn' as const } : {}) });
     }
     return outcome;
   }
@@ -404,7 +406,8 @@ export class InteractionRouter {
     } finally {
       permit.release();
       audit.record({ event: 'member_lookup_page', title: 'Member details viewed', outcome, userId: interaction.user.id,
-        targetUserId: navigation.userId, channelId: interaction.channelId, discord: false });
+        targetUserId: navigation.userId, channelId: interaction.channelId, discord: false,
+        ...(outcome === 'error' ? { level: 'warn' as const } : {}) });
     }
   }
 
@@ -459,7 +462,8 @@ export class InteractionRouter {
     } finally {
       permit.release();
       audit.record({ event: 'member_private_view', title: 'Private member details viewed', outcome,
-        userId: interaction.user.id, targetUserId: target.userId, channelId: interaction.channelId, discord: false });
+        userId: interaction.user.id, targetUserId: target.userId, channelId: interaction.channelId, discord: false,
+        ...(outcome === 'error' ? { level: 'warn' as const } : {}) });
     }
   }
 
@@ -484,7 +488,7 @@ export class InteractionRouter {
     catch (error) {
       audit.record({ event: 'verification_failed', title: 'Verification failed', outcome: 'error',
         userId: interaction.user.id, channelId: interaction.channelId,
-        priority: 'critical',
+        priority: 'critical', level: 'warn',
         detail: error instanceof SetupError ? error.message : errorSummary(error) });
       throw error;
     }
@@ -550,7 +554,7 @@ export class InteractionRouter {
     try { result = await service.set(interaction.user.id, action.action === 'join'); }
     catch (error) {
       audit.record({ event: 'bulletin_failed', title: 'Bulletin update failed', outcome: 'error',
-        userId: interaction.user.id, channelId: interaction.channelId, roleId, priority: 'critical',
+        userId: interaction.user.id, channelId: interaction.channelId, roleId, priority: 'critical', level: 'warn',
         detail: error instanceof SetupError ? error.message : errorSummary(error) });
       throw error;
     }

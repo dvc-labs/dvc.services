@@ -68,7 +68,8 @@ export class GuildActivity {
       ] });
     if (member.user.bot) return;
     if (this.welcomeQueue.length >= 50) {
-      this.deps.audit.record({ event: 'welcome_dm', title: 'Welcome DM not sent', outcome: 'queue_full', userId: member.id, discord: false });
+      this.deps.audit.record({ event: 'welcome_dm', title: 'Welcome DM not sent', outcome: 'queue_full', userId: member.id,
+        discord: false, level: 'warn' });
       return;
     }
     this.welcomeQueue.push(member);
@@ -90,7 +91,7 @@ export class GuildActivity {
         try { await this.wait(waitMs, this.welcomeStop.signal); }
         catch (error) {
           if (!this.stopped) this.deps.audit.record({ event: 'welcome_dm', title: 'Welcome DM not sent',
-            outcome: 'pacing_failed', userId: member.id, detail: errorSummary(error), discord: false });
+            outcome: 'pacing_failed', userId: member.id, detail: errorSummary(error), discord: false, level: 'warn' });
           return;
         }
       }

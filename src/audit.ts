@@ -1,5 +1,6 @@
 import { channelMention, roleMention, userMention, type TextChannel } from 'discord.js';
-import { errorSummary, type Logger } from './logger.js';
+import type { LogLevel } from './config.js';
+import { errorSummary, type LogFields, type Logger } from './logger.js';
 import { card, humanise, type CardField } from './ui.js';
 
 export interface AuditEvent {
@@ -21,6 +22,15 @@ export interface AuditEvent {
   discord?: boolean;
   // Successes have reserved capacity, but cannot consume failure/lifecycle slots.
   priority?: 'routine' | 'important' | 'critical';
+  // Console level. Defaults to error for an 'error' outcome, warn for other critical records, otherwise info.
+  // Priority is about Discord delivery, so lifecycle records such as bot_online set info explicitly.
+  level?: LogLevel;
+  // Extra operator diagnostics for the console line only, such as stack frames. Never shown on Discord.
+  consoleFields?: LogFields;
+}
+
+export function auditLevel(event: AuditEvent): LogLevel {
+  return event.level ?? (event.outcome === 'error' ? 'error' : event.priority === 'critical' ? 'warn' : 'info');
 }
 
 export type AuditSink = (event: AuditEvent) => Promise<void>;
@@ -57,19 +67,26 @@ export class AuditLog {
 
   setSink(sink: AuditSink): void { this.sink = sink; }
 
+  // Records stay console-only from now on, e.g. once the Discord client is gone.
+  detach(): void { this.sink = undefined; }
+
   record(event: AuditEvent): void {
-    this.logger.write('info', event.event, {
+    const core: LogFields = {
       outcome: event.outcome, userId: event.userId, channelId: event.channelId,
       command: event.command, durationMs: event.durationMs, roleId: event.roleId, detail: event.detail,
       actorId: event.actorId, targetUserId: event.targetUserId,
       context: event.fields?.map(field => `${field.name}: ${field.value}`).join(' | '),
-    });
+    };
+    // A console-only field never replaces a core field, even an unset one; it is kept under a prefixed name.
+    const extra: LogFields = {};
+    for (const [key, value] of Object.entries(event.consoleFields ?? {})) extra[key in core ? `console_${key}` : key] = value;
+    this.logger.write(auditLevel(event), event.event, { ...core, ...extra });
     if (!this.sink || event.discord === false) return;
     const rank = priorityRank(event);
     const nonCritical = this.queue.filter(queued => priorityRank(queued) < 2).length;
     const routine = this.queue.filter(queued => priorityRank(queued) === 0).length;
     if (rank === 0 && (routine >= 60 || nonCritical >= 80 || this.queue.length >= 100)) {
-      this.logger.write('warn', 'audit_queue_full', { outcome: 'Discord copy dropped; console copy retained' });
+      this.logger.write('warn', 'audit_queue_full', { eventName: event.event, outcome: 'Discord copy dropped; console copy retained' });
       return;
     }
     if (this.queue.length >= 100 || (rank === 1 && nonCritical >= 80)) {
@@ -79,11 +96,12 @@ export class AuditLog {
         replace = this.queue.findIndex(queued => priorityRank(queued) === tier);
       }
       if (replace === -1) {
-        this.logger.write('warn', 'audit_queue_full', { outcome: 'Discord copy dropped; console copy retained' });
+        this.logger.write('warn', 'audit_queue_full', { eventName: event.event, outcome: 'Discord copy dropped; console copy retained' });
         return;
       }
-      this.queue.splice(replace, 1);
-      this.logger.write('warn', 'audit_lower_priority_evicted', { outcome: 'Higher-priority record retained; console copies retained' });
+      const [evicted] = this.queue.splice(replace, 1);
+      this.logger.write('warn', 'audit_lower_priority_evicted', {
+        eventName: evicted?.event, outcome: 'Higher-priority record retained; console copies retained' });
     }
     const firstLower = this.queue.findIndex(queued => priorityRank(queued) < rank);
     if (firstLower !== -1) this.queue.splice(firstLower, 0, event);
@@ -101,7 +119,9 @@ export class AuditLog {
   private async drain(): Promise<void> {
     while (this.queue.length) {
       const event = this.queue.shift()!;
-      try { await this.sink!(event); }
+      const sink = this.sink;
+      if (!sink) { this.queue.length = 0; return; }
+      try { await sink(event); }
       catch (error) {
         this.logger.write('warn', 'discord_audit_failed', { error: errorSummary(error), eventName: event.event });
       }

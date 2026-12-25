@@ -3,8 +3,8 @@
 The Discord service bot for **dvc.labs** — a home for dvc. projects, experiments, and a look behind the scenes.
 
 [![CI](https://github.com/dvc-labs/dvc.services/actions/workflows/ci.yml/badge.svg)](https://github.com/dvc-labs/dvc.services/actions/workflows/ci.yml)
-![Version](https://img.shields.io/badge/version-0.3.0-26bcc5)
-![Node.js](https://img.shields.io/badge/Node.js-24_LTS-26bcc5)
+![Version](https://img.shields.io/badge/version-0.4.0-26bcc5)
+![Node.js](https://img.shields.io/badge/Node.js-26_LTS-26bcc5)
 [![MIT](https://img.shields.io/badge/license-MIT-26bcc5)](LICENSE)
 
 ## Commands and verification
@@ -49,10 +49,10 @@ Use separate standard text channels. Allow the bot to view, send, read history, 
 
 ## Persistent storage
 
-`DATA_DIR` contains `dvc-services.sqlite`. It holds panel upgrade markers and Cherry Creek approval metadata: Discord request, member, reviewer, role, timestamp, and announcement references. It does not contain Java usernames, Hall conversations, or credentials.
+`DATA_DIR` contains `dvc-services.sqlite`. It holds panel upgrade markers and Cherry Creek approval metadata: Discord request, member, reviewer, role, timestamp, and announcement references. It also lists open whitelist requests by request message, channel and applicant ID with the card's time, so a new submission checks only that member's cards instead of reading the whole moderation channel. A row is removed when its card is reviewed through the bot, when that member's next submission finds the card deleted or closed, or when the background scan at the next start no longer finds the card open. Until the first scan completes, submissions read the channel history as before. It does not contain Java usernames, Hall conversations, or credentials.
 
 - **Docker Compose:** `bot_data` mounts at `/data` automatically. Keep the named volume when recreating the container; `docker compose down -v` removes it.
-- **loon.host:** Set `DATA_DIR=/home/container/data` if that directory is on your server's retained disk. Use a writable directory outside the deployment checkout and confirm it survives a redeploy. Use the existing Node 24 build and start settings.
+- **loon.host:** Set `DATA_DIR=/home/container/data` if that directory is on your server's retained disk. Use a writable directory outside the deployment checkout and confirm it survives a redeploy. Select Node 26 for the build and start settings.
 
 Keep the state directory private, back up the whole directory with the bot stopped, and run only one instance against it. Include both database records and moderation cards in the server's retention policy.
 
@@ -71,6 +71,12 @@ Message edit cards show the author when known, the source channel, a link, and *
 If the verification role can view the logs channel, the card keeps the text hidden and names that role without pinging it. Keep the logs channel staff-only to see the copies.
 
 Verification state is the member's Discord role, and the panel lives in Discord message history. Welcome delivery uses a queue of 50 pending DMs, 1.5-second pacing, shutdown cancellation, and per-process join deduplication. A first member update without a cached prior state records current values explicitly as a snapshot. Native audit entries record actual administrative actions without guessing an actor for unrelated join/leave events. The bot's own verification, Bulletin, and Minecrafter role-change audit copies stay in the console to avoid duplicate Discord posts. Logs include identifiers, membership changes, and native audit reasons, so restrict access and choose retention appropriately. See [SECURITY.md](SECURITY.md).
+
+Console logs are one JSON object per line. Operational failures (records with an error outcome or critical priority, and dropped welcome DMs) log at `warn` or `error` whatever their Discord delivery, so `LOG_LEVEL=warn` keeps them. A member's closed DMs and similar expected results stay at `info`. Errors are summarised by type and code (for example `DiscordjsError code=TokenInvalid` or `DiscordAPIError code=50013 status=403`); crashes add stack frames but never error messages. `DISCORD_TOKEN` and `HALLAI_API_KEY` are redacted from every line; a Hall key shorter than 12 characters cannot be redacted safely and triggers a startup warning.
+
+## Health and restarts
+
+`/healthz` reports that the process is alive. `/readyz`, which the Docker `HEALTHCHECK` uses, is 200 only while the bot is online and every gateway shard is connected. Some faults a restart cannot fix: Discord rejects the token or an intent, the daily session-start limit is used up, or a startup check fails, such as the bot's role sitting below the verification role. On such a fault the bot records `bot_blocked` with a hint (also as a card in the logs channel while Discord still accepts it), releases its gateway session, reports `/readyz` 503, and exits after five minutes so the host can try again. For a token or intent refusal during login, `bot_blocked` may name `discord_disconnected` as its reason. Restarting straight away would spend one of Discord's 1,000 daily session starts per attempt, and once they run out the bot cannot connect for up to a day. A login that fails before the gateway connection, such as a DNS or network error, exits straight away, because a restart then costs no session start.
 
 ## TypeScript and JavaScript
 

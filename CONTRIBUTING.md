@@ -4,7 +4,7 @@ Small, focused improvements are welcome. Open an issue to discuss larger feature
 
 ## Development setup
 
-Use Node.js 24.x LTS, at least 24.17.0, and npm. Create a **separate Discord application and test server**; never use the production token while another instance is online. Replace every Discord ID in your local environment with the corresponding test-server value.
+Use Node.js 26.x LTS, at least 26.12.0, and npm. Create a **separate Discord application and test server**; never use the production token while another instance is online. Replace every Discord ID in your local environment with the corresponding test-server value.
 
 ```bash
 git clone https://github.com/dvc-labs/dvc.services.git

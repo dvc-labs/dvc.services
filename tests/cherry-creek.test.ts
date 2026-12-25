@@ -3,12 +3,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { Collection, MessageFlags, PermissionFlagsBits, PermissionsBitField, type ButtonInteraction,
+import { Collection, ComponentType, MessageFlags, PermissionFlagsBits, PermissionsBitField, type ButtonInteraction,
   type ChatInputCommandInteraction, type ModalSubmitInteraction, type TextChannel } from 'discord.js';
 import { AuditLog, type AuditEvent } from '../src/audit.js';
 import { CHERRY_MODAL_ID, CherryCreek } from '../src/cherry-creek.js';
 import { Logger } from '../src/logger.js';
-import { BotState, type CherryApprovalStore, type SavedCherryApproval } from '../src/state.js';
+import { BotState, type CherryStore, type SavedCherryApproval } from '../src/state.js';
 import { messageLinks, messageText, testConfig, TEST_MINECRAFT_CHANNEL_ID as MINECRAFT, TEST_MOD_CHANNEL_ID as MOD } from './helpers.js';
 
 const APPLICANT = '777777777777777777';
@@ -35,10 +35,11 @@ function fixture() {
   const message: StaffMessage = { id: MESSAGE, author: { id: config.applicationId }, components: [] };
   const history = new Collection<string, StaffMessage>();
   const historyReads: (string | undefined)[] = [];
+  const singleReads: string[] = [];
   const permissions = new PermissionsBitField([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory]);
   const options = {
     failAnnouncement: false, failDecision: false, failReceipt: false, failRole: false, failRoleCheck: false,
-    applicantCanReceiveRole: true, grantWithoutResponse: false,
+    applicantCanReceiveRole: true, grantWithoutResponse: false, missingMessageThrows: false,
     async beforeEdit() {}, async beforeAnnounce() {}, async beforeHistory() {}, async beforeSend() {},
   };
   const mod = {
@@ -61,7 +62,10 @@ function fixture() {
         assert.equal(cache, false);
         if (id) {
           assert.equal(force, true);
-          return history.get(id);
+          singleReads.push(id);
+          const found = history.get(id);
+          if (!found && options.missingMessageThrows) throw Object.assign(new Error('Unknown Message'), { code: 10008 });
+          return found;
         }
         assert.equal(limit, 100);
         historyReads.push(before);
@@ -102,7 +106,28 @@ function fixture() {
     },
   };
   const records = new Map<string, SavedCherryApproval>();
-  const approvals: CherryApprovalStore = {
+  const openRequests = new Map<string, string>();
+  const requestChannels = new Map<string, string>();
+  const requestTimes = new Map<string, number>();
+  const markers = new Set<string>();
+  const approvals: CherryStore = {
+    openRequests: (_guildId, channelId, applicantId) => [...openRequests]
+      .filter(([requestId, id]) => id === applicantId && requestChannels.get(requestId) === channelId).map(([requestId]) => requestId),
+    addRequest: request => {
+      if (openRequests.has(request.requestId)) return;
+      openRequests.set(request.requestId, request.applicantId);
+      requestChannels.set(request.requestId, request.channelId);
+      requestTimes.set(request.requestId, request.createdAt);
+    },
+    closeRequest: key => { openRequests.delete(key.requestId); },
+    pruneRequests: (_guildId, channelId, open, before) => {
+      const stale = [...openRequests.keys()].filter(id => requestChannels.get(id) === channelId
+        && (requestTimes.get(id) ?? 0) < before && !open.has(id));
+      for (const id of stale) openRequests.delete(id);
+      return stale.length;
+    },
+    hasMarker: key => markers.has(key),
+    mark: key => { markers.add(key); },
     get: key => records.get(key.requestId),
     begin: approval => { records.set(approval.requestId, { ...approval, roleConfirmed: false, announcementId: null }); },
     cancelUnconfirmed: key => {
@@ -140,7 +165,10 @@ function fixture() {
     return r;
   }
   return { service, freshService, modPosts, announcements, edits, interaction, reviewer, audit, auditEvents, consoleLogs, roleWrites, approvals,
-    config, options, message, history, historyReads, permissions, advance: (ms: number) => { now += ms; },
+    config, options, message, history, historyReads, singleReads, permissions, openRequests, requestChannels, requestTimes, markers,
+    now: () => now,
+    indexed: () => { markers.add('cherry_requests_indexed:' + config.guildId + ':' + MOD); },
+    advance: (ms: number) => { now += ms; },
     submit: async (activeService = service) => {
       const f = interaction(); await activeService.submit(f.modal); return f;
     } };
@@ -474,4 +502,238 @@ test('failure to update the receipt leaves the sent announcement available and n
   assert.equal(f.announcements.length, 1);
   assert.ok(f.auditEvents.some(e => e.event === 'cherry_receipt_failed'));
   assert.ok(f.auditEvents.some(e => e.event === 'cherry_notice_sent'));
+});
+
+const OTHER_APPLICANT = '777777777777777770';
+function reviewCard(applicantId: string, disabled = false) {
+  return [{ toJSON: () => ({ type: ComponentType.Container, components: [{ type: ComponentType.ActionRow, components: [
+    { type: ComponentType.Button, custom_id: 'dvc:cherry:v1:review:accepted:' + applicantId + ':Other_Name', disabled },
+    { type: ComponentType.Button, custom_id: 'dvc:cherry:v1:review:declined:' + applicantId + ':Other_Name', disabled },
+  ] }] }) }];
+}
+
+test('once indexed, a pending check fetches only the applicant\'s own cards, however long the channel is', async () => {
+  const f = fixture();
+  f.indexed();
+  for (let i = 0; i < 12_000; i++) {
+    const id = String(BigInt(MESSAGE) - 10n - BigInt(i));
+    f.history.set(id, { id, author: { id: MODERATOR }, components: [] });
+  }
+  const first = await f.submit();
+  assert.match(messageText(first.replies.at(-1)), /Request sent/);
+  assert.deepEqual([...f.openRequests], [[MESSAGE, APPLICANT]]);
+  f.advance(61_000);
+  const second = f.interaction(); second.raw.username = 'Another_Name';
+  await f.service.submit(second.modal);
+  assert.match(messageText(second.replies.at(-1)), /Request already pending/);
+  assert.equal(f.modPosts.length, 1);
+  assert.deepEqual(f.historyReads, []);
+  assert.deepEqual(f.singleReads, [MESSAGE]);
+});
+
+test('reviewed, deleted, and hand-edited cards stop blocking a new request', async () => {
+  for (const change of ['declined', 'accepted', 'deleted', 'edited']) {
+    const f = fixture();
+    f.indexed();
+    await f.submit();
+    if (change === 'declined') {
+      const decline = f.reviewer(); decline.raw.customId = BUTTON.replace('accepted', 'declined');
+      await f.service.review(decline.button, f.config.applicationId);
+      assert.equal(f.openRequests.size, 0, change);
+    }
+    if (change === 'accepted') {
+      await f.service.review(f.reviewer().button, f.config.applicationId);
+      assert.equal(f.openRequests.size, 0, change);
+    }
+    if (change === 'deleted') {
+      // discord.js rejects a forced fetch of a deleted message with Unknown Message (10008).
+      f.history.delete(MESSAGE);
+      f.options.missingMessageThrows = true;
+    }
+    if (change === 'edited') f.message.components = reviewCard(APPLICANT, true);
+    f.advance(61_000);
+    const next = await f.submit();
+    assert.match(messageText(next.replies.at(-1)), /Request sent/, change);
+    assert.equal(f.modPosts.length, 2, change);
+    assert.deepEqual([...f.openRequests.values()], [APPLICANT], change);
+    assert.deepEqual(f.historyReads, [], change);
+  }
+});
+
+test('a pending check that Discord cannot answer never posts and keeps the row', async () => {
+  const f = fixture();
+  f.indexed();
+  f.openRequests.set('999999999999999000', APPLICANT); f.requestChannels.set('999999999999999000', MOD);
+  const original = f.history.get.bind(f.history);
+  f.history.get = id => { if (id === '999999999999999000') throw Object.assign(new Error('private REST details'), { code: 50001 }); return original(id); };
+  const r = await f.submit();
+  assert.match(messageText(r.replies.at(-1)), /Request not sent/);
+  assert.equal(f.modPosts.length, 0);
+  assert.equal(f.openRequests.size, 1);
+  const failed = f.consoleLogs.find(log => (log as unknown[])[1] === 'cherry_pending_check_failed') as unknown[];
+  assert.equal(failed[0], 'warn');
+  assert.ok(!JSON.stringify(f.consoleLogs).includes('private REST details'));
+});
+
+test('the index records open cards of every applicant across pages, and each run prunes stale rows', async () => {
+  const f = fixture();
+  const bot = f.config.applicationId;
+  f.history.set('900000000000000001', { id: '900000000000000001', author: { id: bot }, components: reviewCard(OTHER_APPLICANT) });
+  f.history.set('900000000000000002', { id: '900000000000000002', author: { id: bot }, components: reviewCard(APPLICANT, true) });
+  f.history.set('900000000000000003', { id: '900000000000000003', author: { id: MODERATOR }, components: reviewCard(APPLICANT) });
+  for (let i = 0; i < 150; i++) {
+    const id = String(900000000000001000n + BigInt(i));
+    f.history.set(id, { id, author: { id: MODERATOR }, components: [] });
+  }
+  // A row for a card deleted by hand, and one for a card in another channel: only the first is stale here.
+  f.openRequests.set('800000000000000001', APPLICANT); f.requestChannels.set('800000000000000001', MOD);
+  f.requestTimes.set('800000000000000001', 1);
+  f.openRequests.set('800000000000000002', APPLICANT); f.requestChannels.set('800000000000000002', 'another-channel');
+  f.requestTimes.set('800000000000000002', 1);
+  await f.service.indexOpenRequests();
+  assert.deepEqual([...f.openRequests], [['800000000000000002', APPLICANT], ['900000000000000001', OTHER_APPLICANT]]);
+  assert.equal(f.historyReads.length, 2);
+  assert.ok(f.markers.has('cherry_requests_indexed:' + f.config.guildId + ':' + MOD));
+  const indexed = f.consoleLogs.find(log => (log as unknown[])[1] === 'cherry_requests_indexed') as unknown[];
+  assert.equal(indexed[0], 'info');
+  assert.match(String((indexed[2] as { detail: string }).detail), /1 open request\(s\) found in 2 page\(s\); 1 stale row\(s\) removed/);
+  // The next start scans again: a card posted by an older build in between gets its row, a reviewed one loses it.
+  f.history.set('900000000000000004', { id: '900000000000000004', author: { id: bot }, components: reviewCard(APPLICANT) });
+  f.history.get('900000000000000001')!.components = reviewCard(OTHER_APPLICANT, true);
+  f.advance(60_000);
+  await f.service.indexOpenRequests();
+  assert.equal(f.historyReads.length, 4);
+  assert.deepEqual([...f.openRequests].sort(), [['800000000000000002', APPLICANT], ['900000000000000004', APPLICANT]]);
+  await f.audit.flush();
+  assert.deepEqual(f.auditEvents, []);
+});
+
+test('an index without history access, even lost during a page, keeps the fallback and warns the operator', async () => {
+  for (const when of ['before', 'during']) {
+    const f = fixture();
+    if (when === 'before') f.permissions.remove(PermissionFlagsBits.ReadMessageHistory);
+    // Discord answers an empty page when the permission disappears mid-request.
+    else f.options.beforeHistory = async () => { f.permissions.remove(PermissionFlagsBits.ReadMessageHistory); };
+    await f.service.indexOpenRequests();
+    assert.equal(f.markers.size, 0, when);
+    const failed = f.consoleLogs.find(log => (log as unknown[])[1] === 'cherry_index_failed') as unknown[];
+    assert.equal(failed[0], 'warn', when);
+    assert.match(String((failed[2] as { detail: string }).detail), /Read Message History/, when);
+  }
+});
+
+test('an index that runs out of time or is stopped keeps every row and sets no marker', async () => {
+  const f = fixture();
+  f.openRequests.set('800000000000000001', APPLICANT); f.requestChannels.set('800000000000000001', MOD);
+  f.requestTimes.set('800000000000000001', 1);
+  for (let i = 0; i < 300; i++) {
+    const id = String(900000000000001000n + BigInt(i));
+    f.history.set(id, { id, author: { id: MODERATOR }, components: [] });
+  }
+  f.options.beforeHistory = async () => { f.advance(2 * 60_000); };
+  await f.service.indexOpenRequests();
+  assert.equal(f.markers.size, 0);
+  assert.equal(f.openRequests.size, 1);
+  const incomplete = f.consoleLogs.find(log => (log as unknown[])[1] === 'cherry_index_incomplete') as unknown[];
+  assert.equal(incomplete[0], 'warn');
+
+  const stopped = fixture();
+  let active = true;
+  stopped.options.beforeHistory = async () => { active = false; };
+  await stopped.service.indexOpenRequests(() => active);
+  assert.equal(stopped.markers.size, 0);
+  assert.equal(stopped.historyReads.length, 1);
+  assert.ok(!stopped.consoleLogs.some(log => String((log as unknown[])[1]).startsWith('cherry_index')));
+});
+
+test('a review that fails before the card is closed keeps the open-request row', async () => {
+  for (const change of ['ineligible', 'role', 'storage', 'card_edit']) {
+    const f = fixture();
+    f.indexed();
+    await f.submit();
+    if (change === 'ineligible') f.options.applicantCanReceiveRole = false;
+    if (change === 'role') f.options.failRole = true;
+    if (change === 'card_edit') f.options.failDecision = true;
+    const store = change === 'storage' ? { ...f.approvals, begin: () => { throw new Error('SQLITE_BUSY'); } } : f.approvals;
+    await f.freshService(store).review(f.reviewer().button, f.config.applicationId);
+    assert.deepEqual([...f.openRequests], [[MESSAGE, APPLICANT]], change);
+  }
+});
+
+test('a review of a card that is already closed drops its row', async () => {
+  const f = fixture();
+  f.indexed();
+  await f.submit();
+  f.message.components = reviewCard(APPLICANT, true);
+  const r = f.reviewer();
+  await f.service.review(r.button, f.config.applicationId);
+  assert.match(messageText(r.replies.at(-1)), /Request already closed/);
+  assert.equal(f.openRequests.size, 0);
+});
+
+test('storage failures for open-request rows are console warnings and never change the reply', async () => {
+  const f = fixture();
+  f.indexed();
+  const failing = { ...f.approvals,
+    addRequest: () => { throw new Error('disk I/O error'); }, closeRequest: () => { throw new Error('disk I/O error'); } };
+  const service = f.freshService(failing);
+  const submitted = await f.submit(service);
+  assert.match(messageText(submitted.replies.at(-1)), /Request sent/);
+  const decline = f.reviewer(); decline.raw.customId = BUTTON.replace('accepted', 'declined');
+  await service.review(decline.button, f.config.applicationId);
+  assert.match(messageText(decline.replies.at(-1)), /Request declined/);
+  const warnings = f.consoleLogs.filter(log => (log as unknown[])[1] === 'cherry_request_record_failed') as unknown[][];
+  assert.deepEqual(warnings.map(log => log[0]), ['warn', 'warn']);
+  assert.ok(!JSON.stringify(f.consoleLogs).includes('disk I/O error'));
+});
+
+test('open requests persist across restarts, per applicant, without Java usernames', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'dvc-cherry-requests-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const guildId = testConfig().guildId;
+  const first = new BotState(dir);
+  try {
+    first.addRequest({ guildId, channelId: MOD, requestId: MESSAGE, applicantId: APPLICANT, createdAt: 2 });
+    first.addRequest({ guildId, channelId: MOD, requestId: ANNOUNCEMENT, applicantId: APPLICANT, createdAt: 1 });
+    first.addRequest({ guildId, channelId: MOD, requestId: ANNOUNCEMENT, applicantId: OTHER_APPLICANT, createdAt: 3 });
+    first.addRequest({ guildId, channelId: MOD, requestId: '999999999999999995', applicantId: OTHER_APPLICANT, createdAt: 4 });
+    first.addRequest({ guildId, channelId: MINECRAFT, requestId: '999999999999999996', applicantId: APPLICANT, createdAt: 5 });
+  } finally { first.close(); }
+  const restarted = new BotState(dir);
+  try {
+    assert.deepEqual(restarted.openRequests(guildId, MOD, APPLICANT), [ANNOUNCEMENT, MESSAGE]);
+    assert.deepEqual(restarted.openRequests(guildId, MINECRAFT, APPLICANT), ['999999999999999996']);
+    restarted.closeRequest({ guildId, requestId: ANNOUNCEMENT });
+    assert.deepEqual(restarted.openRequests(guildId, MOD, APPLICANT), [MESSAGE]);
+    assert.deepEqual(restarted.openRequests(guildId, MOD, OTHER_APPLICANT), ['999999999999999995']);
+    assert.deepEqual(restarted.openRequests('different-guild', MOD, APPLICANT), []);
+    assert.equal(restarted.pruneRequests(guildId, MOD, new Set([MESSAGE]), 5), 1);
+    assert.deepEqual(restarted.openRequests(guildId, MOD, OTHER_APPLICANT), []);
+    assert.deepEqual(restarted.openRequests(guildId, MOD, APPLICANT), [MESSAGE]);
+    assert.deepEqual(restarted.openRequests(guildId, MINECRAFT, APPLICANT), ['999999999999999996']);
+  } finally { restarted.close(); }
+});
+
+test('a v0.3.0 database upgrades in place: approvals kept, open-request table added without usernames', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'dvc-cherry-upgrade-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { DatabaseSync } = await import('node:sqlite');
+  const old = new DatabaseSync(join(dir, 'dvc-services.sqlite'));
+  old.exec('CREATE TABLE bot_meta (key TEXT PRIMARY KEY) STRICT;'
+    + 'CREATE TABLE cherry_approvals (guild_id TEXT NOT NULL, request_id TEXT NOT NULL, applicant_id TEXT NOT NULL, '
+    + 'moderator_id TEXT NOT NULL, role_id TEXT NOT NULL, approved_at INTEGER NOT NULL, '
+    + 'role_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (role_confirmed IN (0, 1)), announcement_id TEXT, '
+    + 'PRIMARY KEY (guild_id, request_id)) STRICT;');
+  old.prepare('INSERT INTO cherry_approvals (guild_id, request_id, applicant_id, moderator_id, role_id, approved_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(testConfig().guildId, MESSAGE, APPLICANT, MODERATOR, MINECRAFTER_ROLE, 1);
+  old.close();
+  const state = new BotState(dir);
+  try {
+    assert.equal(state.get({ guildId: testConfig().guildId, requestId: MESSAGE })?.applicantId, APPLICANT);
+    const probe = new DatabaseSync(join(dir, 'dvc-services.sqlite'), { readOnly: true });
+    try {
+      const columns = probe.prepare('PRAGMA table_info(cherry_requests)').all().map(row => String(row.name));
+      assert.deepEqual(columns, ['guild_id', 'request_id', 'channel_id', 'applicant_id', 'created_at']);
+    } finally { probe.close(); }
+  } finally { state.close(); }
 });

@@ -184,9 +184,9 @@ test('Discord delivery is explicit and independent of event names or outcome wor
 test('structured console logs redact the configured bot token', () => {
   const output = mock.method(console, 'log', () => {});
   try {
-    new Logger('info', 'test-secret').write('info', 'example', { detail: 'contains test-secret' });
+    new Logger('info', 'test-secret-value').write('info', 'example', { detail: 'contains test-secret-value' });
     const line = output.mock.calls[0]!.arguments[0] as string;
-    assert.ok(!line.includes('test-secret'));
+    assert.ok(!line.includes('test-secret-value'));
     assert.ok(line.includes('[REDACTED]'));
   } finally { output.mock.restore(); }
 });

@@ -1,6 +1,6 @@
 {
   "name": "dvc.services",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "Verification and server utilities for the dvc.labs Discord community.",
   "type": "module",
@@ -10,7 +10,9 @@
     "type": "git",
     "url": "git+https://github.com/dvc-labs/dvc.services.git"
   },
-  "engines": { "node": ">=24.17.0 <25" },
+  "engines": {
+    "node": ">=26.12.0 <27"
+  },
   "scripts": {
     "dev": "node --env-file-if-exists=.env --import tsx src/index.ts",
     "build": "tsc -p tsconfig.build.json",
@@ -20,10 +22,12 @@
     "check": "npm run typecheck && npm test && npm run build",
     "healthcheck": "node dist/healthcheck.js"
   },
-  "dependencies": { "discord.js": "14.28.1" },
+  "dependencies": {
+    "discord.js": "14.29.0"
+  },
   "devDependencies": {
-    "@types/node": "24.19.5",
+    "@types/node": "26.6.12",
     "tsx": "4.23.16",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   }
 }

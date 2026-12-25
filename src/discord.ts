@@ -178,7 +178,7 @@ export async function preflight(client: Client<true>, config: Config) {
   }
   const me = await guild.members.fetchMe();
   if (!me.permissions.has(PermissionFlagsBits.ViewAuditLog)) {
-    throw new SetupError('Give the bot View Audit Log permission for v0.2.0 server activity logging.');
+    throw new SetupError('Give the bot View Audit Log permission for server activity logging.');
   }
 
   async function channel(id: string, label: string): Promise<TextChannel> {

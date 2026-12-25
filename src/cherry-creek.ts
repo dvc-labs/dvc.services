@@ -8,7 +8,7 @@ import type { Config } from './config.js';
 import { SetupError } from './errors.js';
 import { errorSummary } from './logger.js';
 import { Cooldown, hasEnabledButton, hasMatchingButton, serverAccessRole } from './policy.js';
-import type { CherryApproval, CherryApprovalStore } from './state.js';
+import type { CherryApproval, CherryStore } from './state.js';
 import { card, discordTime, linkButton } from './ui.js';
 
 export const CHERRY_MODAL_ID = 'dvc:cherry:v1:request';
@@ -24,6 +24,9 @@ const CHERRY_LINKS = [
 const CHERRY_COLOR = 0xffb7c5;
 const HISTORY_PAGE_SIZE = 100;
 const HISTORY_CHECK_BUDGET_MS = 20_000;
+// The one-off index of cards posted before open requests were stored runs in the background.
+const INDEX_BUDGET_MS = 5 * 60_000;
+const INDEX_MAX_PAGES = 1_000;
 
 interface CherryRequest { applicantId: string; username: string }
 export interface MinecrafterGateway {
@@ -89,7 +92,7 @@ export class CherryCreek {
   private readonly reviewing = new Set<string>();
 
   constructor(private readonly config: Config, private readonly mod: TextChannel, private readonly minecraft: TextChannel,
-    private readonly audit: AuditLog, private readonly approvals: CherryApprovalStore,
+    private readonly audit: AuditLog, private readonly store: CherryStore,
     private readonly minecrafter: MinecrafterGateway, private readonly now = Date.now) {
     this.submissionCooldown = new Cooldown(60_000, now);
   }
@@ -115,14 +118,97 @@ export class CherryCreek {
     return 'form_opened';
   }
 
+  private get indexMarker(): string { return 'cherry_requests_indexed:' + this.config.guildId + ':' + this.mod.id; }
+
+  private assertCanReadHistory(): void {
+    // Discord can return an empty page for missing Read Message History.
+    if (!this.mod.permissionsFor(this.config.applicationId)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory])) {
+      throw new SetupError('Cherry Creek needs View Channel and Read Message History in MOD_CHANNEL_ID to check pending requests.');
+    }
+  }
+
+  // Scans the moderation channel in the background (at each start) and stores every open card, then prunes rows of
+  // cards that were reviewed, deleted, or posted by an older build in the meantime. The first complete scan enables
+  // stored pending checks; until then submissions read the channel history. isActive stops it once the bot parks.
+  async indexOpenRequests(isActive: () => boolean = () => true): Promise<void> {
+    const started = this.now();
+    const { guildId } = this.config;
+    const channelId = this.mod.id;
+    const open = new Set<string>();
+    let before: string | undefined;
+    let pages = 0;
+    try {
+      for (;;) {
+        if (!isActive()) return;
+        this.assertCanReadHistory();
+        if (pages >= INDEX_MAX_PAGES || this.now() - started >= INDEX_BUDGET_MS) {
+          this.audit.record({ event: 'cherry_index_incomplete', title: 'Cherry Creek request index incomplete',
+            outcome: 'history_fallback', channelId, discord: false, level: 'warn',
+            detail: `Stopped after ${pages} pages; stored rows were kept and nothing was pruned.` });
+          return;
+        }
+        const messages = await this.mod.messages.fetch({ limit: HISTORY_PAGE_SIZE, cache: false, ...(before ? { before } : {}) });
+        // Discord answers an empty page when Read Message History is missing, which looks like the end of history.
+        this.assertCanReadHistory();
+        if (!isActive()) return;
+        pages++;
+        for (const message of messages.values()) {
+          if (message.author.id !== this.config.applicationId) continue;
+          let applicantId: string | undefined;
+          hasMatchingButton(message.components.map(component => component.toJSON()), (id, disabled) => {
+            const review = disabled ? undefined : parseReview(id);
+            if (review) applicantId = review.applicantId;
+            return !!review;
+          });
+          if (!applicantId) continue;
+          open.add(message.id);
+          this.store.addRequest({ guildId, channelId, requestId: message.id, applicantId,
+            createdAt: message.createdTimestamp ?? this.now() });
+        }
+        if (messages.size < HISTORY_PAGE_SIZE) break;
+        const next = messages.lastKey()!;
+        if (before && BigInt(next) >= BigInt(before)) throw new SetupError('Cherry Creek moderation history pagination did not advance.');
+        before = next;
+      }
+      const pruned = this.store.pruneRequests(guildId, channelId, open, started);
+      this.store.mark(this.indexMarker);
+      this.audit.record({ event: 'cherry_requests_indexed', title: 'Cherry Creek open requests indexed', outcome: 'indexed',
+        channelId, discord: false, durationMs: Math.max(0, this.now() - started),
+        detail: `${open.size} open request(s) found in ${pages} page(s); ${pruned} stale row(s) removed.` });
+    } catch (error) {
+      if (!isActive()) return;
+      this.audit.record({ event: 'cherry_index_failed', title: 'Cherry Creek request index failed', outcome: 'history_fallback',
+        channelId, discord: false, level: 'warn',
+        detail: error instanceof SetupError ? error.message : errorSummary(error) });
+    }
+  }
+
   private async hasPendingRequest(applicantId: string): Promise<boolean> {
+    // Fetching a card needs Read Message History too, and a missing permission must block rather than pass.
+    this.assertCanReadHistory();
+    if (!this.store.hasMarker(this.indexMarker)) return this.scanForPendingRequest(applicantId);
+    const { guildId } = this.config;
+    for (const requestId of this.store.openRequests(guildId, this.mod.id, applicantId)) {
+      let message;
+      try { message = await this.mod.messages.fetch({ message: requestId, cache: false, force: true }); }
+      catch (error) {
+        if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 10008) throw error;
+      }
+      if (message && message.author.id === this.config.applicationId
+        && hasMatchingButton(message.components.map(component => component.toJSON()),
+          (id, disabled) => !disabled && parseReview(id)?.applicantId === applicantId)) return true;
+      // Deleted, reviewed, or edited by hand: the row is stale.
+      this.store.closeRequest({ guildId, requestId });
+    }
+    return false;
+  }
+
+  // Fallback until the open-request index exists: reads the moderation channel from newest to oldest.
+  private async scanForPendingRequest(applicantId: string): Promise<boolean> {
     const deadline = this.now() + HISTORY_CHECK_BUDGET_MS;
     const assertCanCheck = () => {
       if (this.now() >= deadline) throw new SetupError('Cherry Creek moderation history check exceeded its time budget.');
-      // Discord can return an empty page for missing Read Message History.
-      if (!this.mod.permissionsFor(this.config.applicationId)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory])) {
-        throw new SetupError('Cherry Creek needs View Channel and Read Message History in MOD_CHANNEL_ID to check pending requests.');
-      }
+      this.assertCanReadHistory();
     };
     let before: string | undefined;
     assertCanCheck();
@@ -161,7 +247,7 @@ export class CherryCreek {
       try { pending = await this.hasPendingRequest(applicantId); }
       catch (error) {
         this.audit.record({ event: 'cherry_pending_check_failed', title: 'Cherry Creek pending request check failed',
-          outcome: 'history_unconfirmed', userId: applicantId, channelId: this.mod.id, discord: false,
+          outcome: 'history_unconfirmed', userId: applicantId, channelId: this.mod.id, discord: false, level: 'warn',
           detail: error instanceof SetupError ? error.message : errorSummary(error) });
         await this.reply(interaction, 'Request not sent', 'The bot couldn’t check for a pending request. Please try again later or ask a moderator.');
         return;
@@ -182,6 +268,16 @@ export class CherryCreek {
         await this.reply(interaction, 'Request delivery unconfirmed',
           'The bot couldn’t confirm delivery. Please ask a moderator to check before submitting again.');
         return;
+      }
+      try {
+        this.store.addRequest({ guildId: this.config.guildId, channelId: this.mod.id, requestId: messageId, applicantId,
+          createdAt: this.now() });
+      }
+      catch (error) {
+        // The card is posted; the duplicate check misses it until it is reviewed or the next start re-indexes.
+        this.audit.record({ event: 'cherry_request_record_failed', title: 'Cherry Creek open request not stored',
+          outcome: 'storage_unconfirmed', userId: applicantId, channelId: this.mod.id, discord: false, level: 'warn',
+          detail: errorSummary(error) });
       }
       this.audit.record({ event: 'cherry_request_submitted', title: 'Cherry Creek request submitted', outcome: 'pending',
         userId: applicantId, channelId: this.mod.id, priority: 'important', fields: [this.requestLink(messageId)] });
@@ -218,15 +314,16 @@ export class CherryCreek {
       catch (error) {
         if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 10008) throw error;
       }
+      const key = { guildId: this.config.guildId, requestId: messageId };
       if (!message || message.author.id !== botId
         || !hasEnabledButton(message.components.map(component => component.toJSON()), interaction.customId)) {
+        this.forgetRequest(key);
         await this.reply(interaction, 'Request already closed', 'This request was already reviewed or removed.');
         return;
       }
-      const key = { guildId: this.config.guildId, requestId: messageId };
       let approval: CherryApproval | undefined;
       try {
-        const existing = this.approvals.get(key);
+        const existing = this.store.get(key);
         if (existing && (existing.applicantId !== action.applicantId
           || (action.decision === 'accepted' && existing.roleId !== this.minecrafter.roleId))) {
           await this.reply(interaction, 'Approval requires staff attention',
@@ -253,7 +350,7 @@ export class CherryCreek {
               'The Minecrafter role was confirmed or is already held. Ask the server owner to reconcile the role and Paper whitelist.');
             return;
           }
-          this.approvals.cancelUnconfirmed(key);
+          this.store.cancelUnconfirmed(key);
         }
         if (action.decision === 'accepted') {
           approval = existing ?? { ...key, applicantId: action.applicantId, moderatorId: interaction.user.id,
@@ -266,7 +363,7 @@ export class CherryCreek {
               'Check that the applicant is still verified and that the bot can assign Minecrafter. Try Accept again or use Decline if the request should be closed.');
             return;
           }
-          if (!existing) this.approvals.begin(approval);
+          if (!existing) this.store.begin(approval);
           try { await grant(); }
           catch (error) {
             this.logRoleFailure(interaction, approval, 'role_unconfirmed', error);
@@ -274,12 +371,12 @@ export class CherryCreek {
               'No announcement was sent. Retry Accept, or use Decline if the role was not granted and the request should be closed.');
             return;
           }
-          this.approvals.confirmRole(key);
+          this.store.confirmRole(key);
         }
       } catch (error) {
         this.audit.record({ event: 'cherry_approval_storage_failed', title: 'Cherry Creek approval could not be saved',
           outcome: 'storage_unconfirmed', actorId: interaction.user.id, targetUserId: action.applicantId,
-          channelId: this.mod.id, priority: 'critical', detail: errorSummary(error), fields: [this.requestLink(messageId)] });
+          channelId: this.mod.id, priority: 'critical', level: 'error', detail: errorSummary(error), fields: [this.requestLink(messageId)] });
         await this.reply(interaction, 'Approval save not confirmed',
           'No announcement was sent. Ask the server owner to check the bot’s storage before trying again.');
         return;
@@ -297,6 +394,7 @@ export class CherryCreek {
         await this.reply(interaction, 'Review not confirmed', 'Check the moderation card before trying again. No announcement was attempted.');
         return;
       }
+      this.forgetRequest(key);
       this.audit.record({ event: 'cherry_request_reviewed', title: 'Cherry Creek request reviewed', outcome: review.decision,
         actorId: review.moderatorId, targetUserId: action.applicantId, channelId: this.mod.id,
         ...(approval ? { roleId: approval.roleId } : {}),
@@ -321,7 +419,7 @@ export class CherryCreek {
         return;
       }
       const link = '[View approval](https://discord.com/channels/' + this.config.guildId + '/' + this.minecraft.id + '/' + announcementId + ')';
-      try { this.approvals.recordNotice(key, announcementId); }
+      try { this.store.recordNotice(key, announcementId); }
       catch (error) {
         this.audit.record({ event: 'cherry_notice_record_failed', title: 'Cherry Creek notice record could not be saved',
           outcome: 'error', channelId: this.minecraft.id, fields: [this.requestLink(messageId), { name: 'Announcement', value: link }],
@@ -338,6 +436,15 @@ export class CherryCreek {
         fields: [this.requestLink(messageId), { name: 'Announcement', value: link }], priority: 'important' });
       await this.reply(interaction, 'Request accepted', 'The Minecrafter role is set and the applicant was notified in the Minecraft channel. ' + link);
     } finally { this.reviewing.delete(messageId); }
+  }
+
+  // A row that outlives its card only costs one extra fetch in the next pending check, so failures are logged, not fatal.
+  private forgetRequest(key: { guildId: string; requestId: string }): void {
+    try { this.store.closeRequest(key); }
+    catch (error) {
+      this.audit.record({ event: 'cherry_request_record_failed', title: 'Cherry Creek open request not cleared',
+        outcome: 'storage_unconfirmed', channelId: this.mod.id, discord: false, level: 'warn', detail: errorSummary(error) });
+    }
   }
 
   private logRoleFailure(interaction: ButtonInteraction, approval: CherryApproval, outcome: string, error: unknown): void {
