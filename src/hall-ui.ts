@@ -99,12 +99,60 @@ export function usageText(usage: HallUsage): string {
   return `${shortCount(usage.inputTokens)} in · ${shortCount(usage.outputTokens)} out${price}`;
 }
 
+// Code blocks are shown verbatim, so only the text outside ``` fences is rewritten. Fences are recognised
+// the way answerPages() recognises them: by a line that starts with three backticks.
+function outsideFences(text: string, rewrite: (plain: string) => string): string {
+  const output: string[] = [];
+  let plain: string[] = [];
+  let fenced = false;
+  const flush = () => { if (plain.length) output.push(rewrite(plain.join('\n'))); plain = []; };
+  for (const line of text.split('\n')) {
+    const fence = line.startsWith('```');
+    if (!fenced && !fence) { plain.push(line); continue; }
+    if (!fenced) flush();
+    output.push(line);
+    if (fence) fenced = !fenced;
+  }
+  flush();
+  return output.join('\n');
+}
+
+const escapeHost = (host: string) => host.replace(/[^\w.-]|_/g, '\\$&');
+
+// Discord shows only a masked link's label. When the label does not already name the destination's host,
+// the host is added after the link so a citation cannot pose as a different site. Citations stay clickable.
+function showLinkHosts(text: string): string {
+  for (const span of sourceLinks(text).reverse()) {
+    const link = /^\[((?:\\.|[^\]\\])*)\]\(<?(.*?)>?\)$/s.exec(text.slice(span.start, span.end));
+    if (!link) continue;
+    let host: string;
+    try { host = new URL(link[2]!).hostname.replace(/^www\./, ''); } catch { continue; }
+    const label = link[1]!.replace(/\\(.)/g, '$1').trim().toLowerCase()
+      .replace(/^<?https?:\/\//, '').replace(/^www\./, '').split(/[/?#\s>]/)[0];
+    if (!host || label === host) continue;
+    text = `${text.slice(0, span.end)} (${escapeHost(host)})${text.slice(span.end)}`;
+  }
+  return text;
+}
+
+// Hall follows the member's prompt and web content, so an answer must not be able to pass for the bot itself:
+// no live invites, no headings or subtext (the bot's own footer is subtext), no masked link without its host.
+function neutraliseAnswer(text: string): string {
+  return showLinkHosts(text
+    .replace(/\b(https?:\/\/)?((?:www\.)?discord(?:app)?)\.(gg|com\/invite)\b/gi,
+      (_match, scheme: string | undefined, name: string, path: string) =>
+        `${scheme ? scheme.replace(':', ':\u200b') : ''}${name}\u200b.${path}`)
+    .replace(/^([ \t]*(?:>{1,3}[ \t]*)?)-#/gm, '$1\\-#')
+    .replace(/^([ \t]*(?:>{1,3}[ \t]*|[-*+][ \t]+|\d{1,9}[.)][ \t]+)?)#{1,3}[ \t]+(\S.*?)[ \t]*$/gm,
+      (_match, lead: string, title: string) => lead + (title.includes('**') ? title : `**${title}**`)));
+}
+
 export function hallCards(prompt: string, answer: HallReply, emoji: string, ownerId: string, privateReply: boolean) {
   const question = displayText(prompt, MAX_HALL_PROMPT);
-  const reply = answer.reply.trim()
+  const reply = outsideFences(answer.reply.trim()
     .replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu, '')
     .replace(/<(?=@[!&]?\d|#\d|a?:[\w]+:\d|t:-?\d|\/[^:\n]+:\d)/g, '‹')
-    .replace(/(^|\s)@(everyone|here)\b/g, '$1@\u200b$2') || 'No displayable text was returned.';
+    .replace(/(^|\s)@(everyone|here)\b/g, '$1@\u200b$2'), neutraliseAnswer) || 'No displayable text was returned.';
   const body = reply + (answer.truncated ? '\n\n*Hall reached its reply limit. Ask a follow-up to continue.*' : '');
   const pages = answerPages(body, PAGE_SIZE - question.length);
   // Hall only moderates when its optional classifier is on, so "checked" is not shown as a guarantee.

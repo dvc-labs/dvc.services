@@ -48,3 +48,20 @@ export function captureLogger(level: LogLevel = 'debug', secrets: readonly strin
   const logger = new Logger(level, secrets, (_level, line) => { raw.push(line); lines.push(JSON.parse(line) as LogLine); });
   return { logger, raw, lines, find: (event: string) => lines.find(line => line.event === event) };
 }
+
+// Every button in a payload, however deeply nested, as Discord receives it.
+export function messageButtons(payload: unknown): { label?: string; customId?: string; url?: string; disabled: boolean }[] {
+  const buttons: { label?: string; customId?: string; url?: string; disabled: boolean }[] = [];
+  function walk(value: unknown): void {
+    if (!value || typeof value !== 'object') return;
+    if (Array.isArray(value)) { value.forEach(walk); return; }
+    const item = value as { type?: unknown; label?: string; custom_id?: string; url?: string; disabled?: boolean };
+    if (item.type === ComponentType.Button) {
+      buttons.push({ ...(item.label ? { label: item.label } : {}), ...(item.custom_id ? { customId: item.custom_id } : {}),
+        ...(item.url ? { url: item.url } : {}), disabled: item.disabled === true });
+    }
+    Object.values(value).forEach(walk);
+  }
+  walk(JSON.parse(JSON.stringify(payload)));
+  return buttons;
+}

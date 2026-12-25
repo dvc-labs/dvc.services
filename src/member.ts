@@ -1,10 +1,10 @@
 import {
-  ActivityType, ButtonBuilder, ButtonStyle, PermissionFlagsBits, channelMention, roleMention, userMention,
-  type Guild, type GuildMember, type User,
+  ActivityType, ButtonBuilder, ButtonStyle, ComponentType, PermissionFlagsBits, channelMention, roleMention, userMention,
+  type Guild, type GuildMember, type User, type UserFlagsString,
 } from 'discord.js';
 import type { Config } from './config.js';
 import { MEMBER_CUSTOM_ID_PREFIX, serverAccessRole } from './policy.js';
-import { brandedTitle, card, discordTime, displayText, humanise, type CardField } from './ui.js';
+import { brandedTitle, card, discordTime, displayText, FOOTER_PREFIX, humanise, type CardField } from './ui.js';
 
 export interface MemberPage { title: string; fields: CardField[]; staffOnly?: boolean }
 export interface MemberReport { userId: string; thumbnail: string; pages: MemberPage[]; emoji?: string }
@@ -21,6 +21,17 @@ function splitValues(values: string[], limit = 1_800): string[] {
   return chunks;
 }
 
+// The badges Discord itself shows on profiles. public_flags carries other bits too, such as the unstable
+// Spammer flag, which must never label a member on a public card; those appear on the staff page only.
+const PUBLIC_BADGES = new Map<UserFlagsString, string>([
+  ['Staff', 'Discord Staff'], ['Partner', 'Partnered Server Owner'], ['CertifiedModerator', 'Moderator Programs Alumni'],
+  ['Hypesquad', 'HypeSquad Events'], ['HypeSquadOnlineHouse1', 'HypeSquad Bravery'],
+  ['HypeSquadOnlineHouse2', 'HypeSquad Brilliance'], ['HypeSquadOnlineHouse3', 'HypeSquad Balance'],
+  ['BugHunterLevel1', 'Bug Hunter'], ['BugHunterLevel2', 'Gold Bug Hunter'], ['ActiveDeveloper', 'Active Developer'],
+  ['VerifiedDeveloper', 'Early Verified Bot Developer'], ['PremiumEarlySupporter', 'Early Supporter'],
+  ['VerifiedBot', 'Verified app'],
+]);
+
 function yesNo(value: boolean | null): string { return value === null ? 'Not observed' : value ? 'Yes' : 'No'; }
 function profileLink(label: string, url: string | null | undefined): string {
   return url ? `[${label}](${url})` : 'Not set';
@@ -29,6 +40,7 @@ function profileLink(label: string, url: string | null | undefined): string {
 export function buildMemberReport(member: GuildMember, user: User, config: Config): MemberReport {
   const pages: MemberPage[] = [];
   const accessRole = serverAccessRole(member.roles.cache, config);
+  const flags = user.flags?.toArray() ?? [];
   // Split by rendered length, not role count: even a 250-role member stays within V2 limits.
   function addPage(title: string, fields: CardField[], staffOnly = false): void {
     let part: CardField[] = [];
@@ -56,12 +68,14 @@ export function buildMemberReport(member: GuildMember, user: User, config: Confi
     { name: 'Server owner', value: yesNo(member.guild.ownerId === user.id) },
     { name: 'Highest role', value: member.roles.highest.id === member.guild.id ? '@everyone' : roleMention(member.roles.highest.id) },
     { name: 'Boosting since', value: member.premiumSinceTimestamp ? discordTime(member.premiumSinceTimestamp) : 'Not boosting' },
-    { name: 'Public account badges / flags', value: user.flags?.toArray().map(humanise).join(' · ') || 'None exposed' },
+    { name: 'Public account badges', value: [...PUBLIC_BADGES].filter(([flag]) => flags.includes(flag))
+      .map(([, badge]) => badge).join(' · ') || 'None' },
   ]);
   addPage('Staff membership', [
     { name: 'Rules screening', value: member.pending ? 'Pending' : 'No pending screening' },
     { name: 'Timeout', value: member.isCommunicationDisabled() ? discordTime(member.communicationDisabledUntilTimestamp) : 'Not timed out' },
     { name: 'Member flags', value: member.flags.toArray().map(humanise).join(' · ') || 'None' },
+    { name: 'Other account flags', value: flags.filter(flag => !PUBLIC_BADGES.has(flag)).map(humanise).join(' · ') || 'None' },
     { name: 'Bot hierarchy capabilities', value: `Manageable: ${yesNo(member.manageable)} · Kickable: ${yesNo(member.kickable)}\nBannable: ${yesNo(member.bannable)} · Can timeout: ${yesNo(member.moderatable)}\nThese describe the bot’s current permissions and role order.` },
   ], true);
   const roles = [...member.roles.cache.values()].filter(role => role.id !== member.guild.id)
@@ -170,6 +184,29 @@ export function memberCard(report: MemberReport, ownerId: string, requestedPage:
       + (options.snapshotAt ? ` · Snapshot <t:${Math.floor(options.snapshotAt / 1_000)}:R>` : ''),
     buttons,
   });
+}
+
+export const EXPIRED_CARD_NOTE = 'Expired, run /member again';
+
+// Snapshots live only in memory, so after expiry or a restart a card cannot be re-rendered. This copies the
+// clicked message's components with every interactive button disabled and a note in the footer; links stay usable.
+export function expiredMemberComponents<T>(components: readonly T[]): T[] {
+  const copy = structuredClone(components) as T[];
+  const visit = (value: unknown): void => {
+    if (!value || typeof value !== 'object') return;
+    if (Array.isArray(value)) { value.forEach(visit); return; }
+    const component = value as { type?: unknown; custom_id?: unknown; content?: unknown; disabled?: boolean;
+      components?: unknown; accessory?: unknown };
+    if (component.type === ComponentType.Button && typeof component.custom_id === 'string') component.disabled = true;
+    if (component.type === ComponentType.TextDisplay && typeof component.content === 'string'
+      && component.content.startsWith(FOOTER_PREFIX) && !component.content.includes(EXPIRED_CARD_NOTE)) {
+      component.content += ` · ${EXPIRED_CARD_NOTE}`;
+    }
+    visit(component.components);
+    visit(component.accessory);
+  };
+  copy.forEach(visit);
+  return copy;
 }
 
 export interface MemberSnapshot {

@@ -4,16 +4,16 @@ import { MessageFlags, MessageFlagsBitField, PermissionFlagsBits, PermissionsBit
 import { AuditLog, type AuditEvent } from '../src/audit.js';
 import type { Config } from '../src/config.js';
 import { SetupError } from '../src/errors.js';
-import { HallError, type HallReply } from '../src/hall.js';
+import { HallClient, HallError, type HallCommands, type HallOperation, type HallReply, type HallScope } from '../src/hall.js';
 import { hallCards, hallForgetId } from '../src/hall-ui.js';
 import { Logger } from '../src/logger.js';
-import { memberDetailsId, memberNavigationId, type MemberReport } from '../src/member.js';
+import { EXPIRED_CARD_NOTE, memberDetailsId, memberNavigationId, type MemberReport } from '../src/member.js';
 import { BulletinService, type BulletinGateway } from '../src/bulletin.js';
 import { bulletinActionId, BULLETIN_PANEL_BUTTON, BULLETIN_VERIFY_BUTTON, VERIFY_CUSTOM_ID } from '../src/policy.js';
 import { CHERRY_MODAL_ID, CHERRY_REVIEW_PREFIX, type CherryCreek } from '../src/cherry-creek.js';
 import { InteractionRouter, type RouterDependencies } from '../src/router.js';
 import { VerificationService, type VerificationGateway } from '../src/verification.js';
-import { messageText } from './helpers.js';
+import { messageButtons, messageText } from './helpers.js';
 
 function fixture(kind: 'command' | 'button' | 'modal' = 'button') {
   const config: Config = {
@@ -43,6 +43,7 @@ function fixture(kind: 'command' | 'button' | 'modal' = 'button') {
   let ready = true;
   let panelId = 'panel';
   let now = 1_000;
+  let queueDelay = 0;
   let responseCount = 0;
   const deps: RouterDependencies = {
     config, audit, logger, botId: () => 'bot', isReady: () => ready, panelId: () => panelId,
@@ -53,7 +54,8 @@ function fixture(kind: 'command' | 'button' | 'modal' = 'button') {
   };
   const router = new InteractionRouter(deps);
   const raw = {
-    kind,
+    kind, id: 'interaction-1',
+    get createdTimestamp() { return now - queueDelay; },
     guildId: 'guild', channelId: kind === 'command' ? 'commands' : 'verification',
     user: { id: 'member' }, message: { id: 'panel', author: { id: 'bot' }, flags: new MessageFlagsBitField(),
       components: [] as { toJSON(): unknown }[] },
@@ -74,6 +76,7 @@ function fixture(kind: 'command' | 'button' | 'modal' = 'button') {
     async deferUpdate() { raw.deferred = true; raw.responseId = raw.message.id; replies.push({ deferUpdate: true }); },
     async editReply(payload: unknown) { raw.replied = true; replies.push(payload); return { id: raw.responseId }; },
     async deleteReply() { deleted.push(raw.responseId); },
+    async update(payload: unknown) { raw.replied = true; replies.push({ update: payload }); },
     async followUp(payload: unknown) {
       if (raw.kind === 'command' && raw.deferred && !raw.replied) {
         assert.fail('A first follow-up after a public defer would ignore its ephemeral flag');
@@ -88,6 +91,9 @@ function fixture(kind: 'command' | 'button' | 'modal' = 'button') {
       raw.deferred = false; raw.replied = false; raw.ephemeral = null; raw.responseId = id;
     },
     setReady: (value: boolean) => { ready = value; },
+    setQueueDelay: (ms: number) => { queueDelay = ms; },
+    logged: (event: string): Record<string, unknown>[] => logs.filter(([, name]) => name === event)
+      .map(([level, , fields]) => ({ level, ...fields })),
     setPanel: (value: string) => { panelId = value; },
     handle: () => router.handle(raw as unknown as Interaction),
     run: async () => { await router.handle(raw as unknown as Interaction); await audit.flush(); } };
@@ -122,6 +128,7 @@ async function lookupFixture() {
   await f.run();
   const publicId = f.raw.responseId;
   f.useMessage(publicId);
+  f.raw.message.components = (f.replies[1] as { components: { toJSON(): unknown }[] }).components;
   f.raw.customId = memberNavigationId(f.raw.user.id, lookup.userId, 1);
   f.events.length = 0; f.replies.length = 0; f.logs.length = 0;
   return { ...f, publicId };
@@ -241,29 +248,55 @@ test('failure handling does not risk a public follow-up if completing the origin
   assert.equal(JSON.stringify(f.logs).includes('private failure body'), false);
 });
 
-test('expired snapshots ask for a new lookup without performing another API request', async () => {
+// An expired snapshot and one lost in a restart look the same: the card's message ID is no longer cached.
+function assertDisabledInPlace(f: Awaited<ReturnType<typeof lookupFixture>>) {
+  assert.equal(f.raw.deferred, false);
+  assert.equal(f.replies.length, 1);
+  const { update } = f.replies[0] as { update: { flags: number; allowedMentions: unknown } };
+  assert.equal(update.flags, MessageFlags.IsComponentsV2);
+  assert.deepEqual(update.allowedMentions, { parse: [], repliedUser: false });
+  const buttons = messageButtons(update);
+  assert.deepEqual(buttons.filter(button => button.customId).map(button => button.disabled), [true, true, true]);
+  assert.deepEqual(buttons.filter(button => button.url).map(button => [button.label, button.disabled]), [['Open profile', false]]);
+  const text = messageText(update);
+  assert.match(text, /Member · Overview/);
+  assert.ok(text.split('\n').at(-1)!.endsWith(`· ${EXPIRED_CARD_NOTE}`));
+  assert.equal(f.events.length, 0);
+  assert.equal(f.logged('member_lookup_denied')[0]?.outcome, 'expired_navigation');
+}
+
+test('an expired or post-restart card disables its buttons in place instead of sending another message', async () => {
   const f = await lookupFixture();
   f.advance(120_000);
   let reads = 0;
   f.deps.memberReport = async () => { reads++; return lookup; };
   await f.run();
   assert.equal(reads, 0);
-  assert.equal(f.raw.deferred, false);
-  assert.match(messageText(f.replies[0]), /This card has expired/);
-  assert.match(messageText(f.replies[0]), /Run \/member again/);
+  assertDisabledInPlace(f);
 });
 
-test('staff opening details on an expired card also get specific refresh guidance', async () => {
+test('staff opening details on an expired card, theirs or another member’s, also see it disabled', async () => {
+  for (const owner of [true, false]) {
+    const f = await lookupFixture();
+    f.advance(120_000);
+    f.raw.customId = memberDetailsId(f.raw.user.id, lookup.userId);
+    if (!owner) f.raw.user.id = '999999999999999999';
+    f.raw.memberPermissions = new PermissionsBitField(PermissionFlagsBits.ManageGuild);
+    let reads = 0;
+    f.deps.memberReport = async () => { reads++; return lookup; };
+    await f.run();
+    assert.equal(reads, 0);
+    assertDisabledInPlace(f);
+  }
+});
+
+test('a lost update on an expired card is logged with its interaction context', async () => {
   const f = await lookupFixture();
   f.advance(120_000);
-  f.raw.customId = memberDetailsId(f.raw.user.id, lookup.userId);
-  f.raw.memberPermissions = new PermissionsBitField(PermissionFlagsBits.ManageGuild);
-  let reads = 0;
-  f.deps.memberReport = async () => { reads++; return lookup; };
+  f.raw.update = async () => { throw Object.assign(new Error('Unknown interaction'), { code: 10062 }); };
   await f.run();
-  assert.equal(reads, 0);
-  assert.equal(f.raw.deferred, false);
-  assert.match(messageText(f.replies[0]), /This card has expired/);
+  assert.deepEqual(f.logged('interaction_reply_failed').map(line => [line.route, line.interactionId]), [['member_page', 'interaction-1']]);
+  assert.equal(f.logged('interaction_expired').length, 1);
 });
 
 test('private staff details require Manage Server or Moderate Members and are never posted publicly', async () => {
@@ -352,6 +385,41 @@ test('forged, stale, wrong-channel, and wrong-guild panels cannot trigger member
     assert.deepEqual(f.awarded, []);
     assert.equal(f.raw.deferred, false);
   }
+});
+
+test('denied Verify clicks stay in the console and say why they were refused', async () => {
+  for (const [change, outcome] of [['not_ready', 'not_ready'], ['channel', 'wrong_channel'], ['author', 'untrusted_author'],
+    ['message', 'stale_panel'], ['guild', 'wrong_guild']] as const) {
+    const f = fixture();
+    if (change === 'not_ready') { f.setReady(false); f.raw.message.id = 'old-panel'; }
+    if (change === 'channel') f.raw.channelId = 'elsewhere';
+    if (change === 'author') f.raw.message.author.id = 'someone';
+    if (change === 'message') f.raw.message.id = 'old-panel';
+    if (change === 'guild') f.raw.guildId = 'another-guild';
+    for (let i = 0; i < 5; i++) await f.run();
+    const lines = f.logged('verification_denied');
+    assert.equal(lines.length, 5, change);
+    assert.deepEqual([lines[0]!.outcome, lines[0]!.level], [outcome, outcome === 'wrong_guild' ? 'debug' : 'info'], change);
+    assert.ok(f.events.every(event => event.event !== 'verification_denied'), change);
+    assert.match(messageText(f.replies[0]), /Verification unavailable/);
+  }
+});
+
+test('an old verification panel gets one staff notice per hour, however often it is pressed', async () => {
+  const f = fixture();
+  f.raw.message.id = 'old-panel';
+  for (let i = 0; i < 20; i++) await f.run();
+  f.raw.user.id = 'another-member';
+  await f.run();
+  assert.deepEqual(f.events.map(event => event.event), ['verification_panel_stale']);
+  assert.equal(f.events[0]!.userId, undefined);
+  assert.equal(f.events[0]!.priority ?? 'routine', 'routine');
+  assert.match(f.events[0]!.detail!, /https:\/\/discord\.com\/channels\/guild\/verification\/old-panel/);
+  assert.equal(f.logged('verification_denied').length, 21);
+  f.advance(60 * 60_000);
+  await f.run();
+  assert.equal(f.events.length, 2);
+  assert.deepEqual(f.awarded, []);
 });
 
 test('forms opened before deployment are ignored without member or role calls', async () => {
@@ -445,15 +513,50 @@ test('concurrent button presses acknowledge processing locally and record one su
   assert.deepEqual(f.events.map(event => event.outcome), ['awarded']);
 });
 
-test('unrelated buttons and forms are ignored', async () => {
+test('unrelated buttons and forms are ignored, with only a short custom ID prefix in a debug line', async () => {
   for (const kind of ['button', 'modal'] as const) {
     const f = fixture(kind);
-    f.raw.customId = 'another-feature';
+    f.raw.customId = 'dvc:legacy:v0:777777777777777777:private-detail';
     await f.run();
     assert.deepEqual(f.awarded, []);
     assert.deepEqual(f.replies, []);
     assert.deepEqual(f.events, []);
+    assert.deepEqual(f.logged('interaction_ignored'), [{ level: 'debug', interactionId: 'interaction-1', kind,
+      userId: 'member', customIdPrefix: 'dvc:legacy:v0' }]);
+    assert.ok(!JSON.stringify(f.logs).includes('private-detail'));
   }
+});
+
+test('every interaction line carries its context, and late or expired interactions are flagged', async () => {
+  const f = fixture();
+  f.setQueueDelay(2_000);
+  f.raw.editReply = async () => { throw Object.assign(new Error('Unknown interaction'), { code: 10062 }); };
+  await f.run();
+  assert.deepEqual(f.awarded, ['member']);
+  const context = { interactionId: 'interaction-1', route: 'verify', userId: 'member', channelId: 'verification' };
+  for (const event of ['interaction_slow_start', 'interaction_reply_failed', 'interaction_expired', 'interaction_completed']) {
+    const lines = f.logged(event);
+    assert.equal(lines.length, 1, event);
+    for (const [key, value] of Object.entries(context)) assert.equal(lines[0]![key], value, `${event}.${key}`);
+  }
+  assert.deepEqual(f.logged('interaction_slow_start').map(line => [line.level, line.queueMs]), [['warn', 2_000]]);
+  assert.deepEqual(f.logged('interaction_expired').map(line => [line.level, line.code, line.queueMs]), [['warn', 10062, 2_000]]);
+  const [completed] = f.logged('interaction_completed');
+  assert.deepEqual([completed!.level, completed!.kind, completed!.outcome, completed!.acknowledged], ['debug', 'button', 'handled', true]);
+  assert.equal(typeof completed!.durationMs, 'number');
+  // Audit lines join on the same interaction ID.
+  assert.equal(f.logged('verification_succeeded')[0]!.interactionId, 'interaction-1');
+});
+
+test('a prompt interaction is not flagged as slow, and command lines carry the queue time in the console', async () => {
+  const f = fixture('command');
+  f.setQueueDelay(300);
+  await f.run();
+  assert.equal(f.logged('interaction_slow_start').length, 0);
+  const [used] = f.logged('command_used');
+  assert.deepEqual([used!.interactionId, used!.queueMs, used!.outcome], ['interaction-1', 300, 'success']);
+  assert.deepEqual(f.logged('interaction_completed').map(line => [line.route, line.outcome]), [['about', 'success']]);
+  assert.equal(f.events[0]!.event, 'command_used');
 });
 
 test('panel command enforces Manage Server at runtime and logs denial', async () => {
@@ -693,7 +796,22 @@ test('a lost Bulletin confirmation reply preserves the role change and its log',
 });
 
 const hallAnswer: HallReply = { reply: 'Verification gives you access to dvc.labs.',
-  webSearch: false, contextFresh: false, truncated: false, safety: undefined };
+  webSearch: false, contextFresh: false, truncated: false, safety: undefined,
+  requestId: 'c793e738-2088-4b35-89fb-535c8818edfe', durationMs: 1_234 };
+
+// A Hall that admits every request unless told otherwise; unexpected generations and resets fail the test.
+function fakeHall(impl: { reserve?: (scope: HallScope, operation: HallOperation) => void;
+  ask?: (scope: HallScope, prompt: string, reset: boolean) => Promise<HallReply>; forget?: (scope: HallScope) => Promise<void> }): HallCommands {
+  return {
+    reserve: (scope, operation) => { impl.reserve?.(scope, operation); return { scope, operation, release: () => {} }; },
+    ask: async (slot, prompt, reset) => impl.ask ? impl.ask(slot.scope, prompt, reset) : assert.fail('Unexpected generation'),
+    forget: async slot => {
+      if (!impl.forget) assert.fail('Unexpected reset');
+      await impl.forget(slot.scope);
+      return { durationMs: 25 };
+    },
+  };
+}
 
 test('/ask defers in the chosen reply mode and keeps the question, answer and continuations in that mode', async () => {
   for (const privateReply of [false, true]) {
@@ -701,14 +819,14 @@ test('/ask defers in the chosen reply mode and keeps the question, answer and co
     f.raw.commandName = 'ask'; f.raw.privateReply = privateReply; f.raw.resetContext = true;
     f.raw.user.id = BULLETIN_TEST_USER;
     f.raw.prompt = '  A private test question  ';
-    f.deps.hall = { ask: async (scope, prompt, reset) => {
+    f.deps.hall = fakeHall({ ask: async (scope, prompt, reset) => {
       assert.equal(f.raw.deferred, true);
       assert.equal(f.raw.ephemeral, privateReply);
       assert.deepEqual(scope, { guildId: 'guild', channelId: 'commands', userId: BULLETIN_TEST_USER, private: privateReply });
       assert.equal(prompt, 'A private test question');
       assert.equal(reset, true);
       return { ...hallAnswer, reply: hallAnswer.reply.repeat(100) };
-    }, forget: async () => { assert.fail('Unexpected forget'); } };
+    } });
     await f.run();
     assert.deepEqual(f.replies[0], privateReply ? { flags: MessageFlags.Ephemeral } : {});
     assert.match(messageText(f.replies[1]), /Your question\*\*\nA private test question[\s\S]+Answer\*\*\nVerification/);
@@ -730,8 +848,7 @@ test('/ask validates its configuration, prompt, and server channel before contac
   for (const invalid of ['guild', 'channel', 'disabled', 'no_prompt', 'blank', 'length']) {
     const f = fixture('command');
     f.raw.commandName = 'ask';
-    if (invalid !== 'disabled') f.deps.hall = { ask: async () => { assert.fail('Unexpected Hall request'); },
-      forget: async () => { assert.fail('Unexpected reset'); } };
+    if (invalid !== 'disabled') f.deps.hall = fakeHall({ reserve: () => { assert.fail('Unexpected Hall request'); } });
     if (invalid === 'guild') f.raw.guildId = 'another';
     if (invalid === 'channel') f.raw.channelId = 'another';
     if (invalid === 'no_prompt') f.raw.prompt = null;
@@ -754,11 +871,11 @@ test('/ask reset:true without a prompt clears the chosen context privately witho
     f.raw.commandName = 'ask'; f.raw.prompt = null;
     f.raw.resetContext = true; f.raw.privateReply = privateReply;
     let resets = 0;
-    f.deps.hall = { ask: async () => { assert.fail('Reset-only must not generate an answer'); }, forget: async scope => {
+    f.deps.hall = fakeHall({ forget: async scope => {
       resets++;
       assert.equal(f.raw.ephemeral, true);
       assert.deepEqual(scope, { guildId: 'guild', channelId: 'commands', userId: f.raw.user.id, private: privateReply });
-    } };
+    } });
     await f.run();
     assert.equal(resets, 1);
     assert.deepEqual(f.replies[0], { flags: MessageFlags.Ephemeral });
@@ -771,14 +888,15 @@ test('/ask reset:true without a prompt clears the chosen context privately witho
 test('a failed public /ask leaves no question or upstream error in the channel or the logs', async () => {
   const f = fixture('command');
   f.raw.commandName = 'ask'; f.raw.prompt = 'private test question';
-  f.deps.hall = { ask: async () => { throw new HallError('access_denied', 403); }, forget: async () => {} };
+  f.deps.hall = fakeHall({ ask: async () => { throw new HallError('access_denied', { status: 403 }); } });
   await f.run();
   assert.equal(f.deleted.length, 1);
   assert.match(messageText(f.replies[1]), /Request finished/);
   assert.equal((f.replies[2] as { flags: number }).flags, MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral);
   assert.match(messageText(f.replies[2]), /Hall connection was refused/);
-  assert.ok(!JSON.stringify([f.replies, f.logs]).includes(f.raw.prompt!));
-  assert.equal(f.events.length, 0);
+  assert.ok(!JSON.stringify([f.replies, f.logs, f.events]).includes(f.raw.prompt!));
+  // Only the staff alert about the refused key reaches Discord, without the member or the question.
+  assert.deepEqual(f.events.map(event => [event.event, event.userId]), [['hall_unavailable', undefined]]);
   assert.ok(f.logs.some(([, event, fields]) => event === 'hall_request_failed' && fields?.status === 403));
 });
 
@@ -795,10 +913,10 @@ function forgetFixture(privateReply: boolean) {
 test('Forget clears the conversation for its requester and reply mode, without editing the answer', async () => {
   for (const privateReply of [false, true]) {
     const f = forgetFixture(privateReply);
-    f.deps.hall = { ask: async () => { assert.fail('Unexpected generation'); }, forget: async scope => {
+    f.deps.hall = fakeHall({ forget: async scope => {
       assert.equal(f.raw.ephemeral, true);
       assert.deepEqual(scope, { guildId: 'guild', channelId: 'commands', userId: BULLETIN_TEST_USER, private: privateReply });
-    } };
+    } });
     await f.run();
     assert.deepEqual(f.replies[0], { flags: MessageFlags.Ephemeral });
     assert.notEqual(f.raw.responseId, f.raw.message.id);
@@ -812,8 +930,7 @@ test('Forget clears the conversation for its requester and reply mode, without e
 test('Forget is denied privately and explains why the button cannot be used', async () => {
   for (const invalid of ['owner', 'guild', 'channel', 'author', 'visibility', 'missing_button', 'not_ready', 'not_configured']) {
     const f = forgetFixture(false);
-    if (invalid !== 'not_configured') f.deps.hall = { ask: async () => { assert.fail('Unexpected generation'); },
-      forget: async () => { assert.fail('Unexpected reset'); } };
+    if (invalid !== 'not_configured') f.deps.hall = fakeHall({ reserve: () => { assert.fail('Unexpected reset'); } });
     if (invalid === 'owner') f.raw.user.id = '888888888888888888';
     if (invalid === 'guild') f.raw.guildId = 'elsewhere';
     if (invalid === 'channel') f.raw.channelId = 'elsewhere';
@@ -829,6 +946,9 @@ test('Forget is denied privately and explains why the button cannot be used', as
       : invalid === 'not_ready' ? /Bot not ready/
         : invalid === 'not_configured' ? /Hall connection is not configured/ : /This button can’t be used here/;
     assert.match(messageText(f.replies[0]), wording, invalid);
+    const outcome = { owner: 'not_owner', not_ready: 'not_ready', not_configured: 'not_configured' }[invalid as string] ?? 'invalid_button';
+    // Another server's clicks are not recorded at all, as with the other denials.
+    assert.deepEqual(f.logged('hall_forget_denied').map(line => line.outcome), invalid === 'guild' ? [] : [outcome], invalid);
   }
 });
 
@@ -848,4 +968,151 @@ test('Cherry Creek command, form, and review route separately even outside the c
   f.useMessage('staff-message'); f.raw.channelId = 'moderation'; f.raw.customId = CHERRY_REVIEW_PREFIX + 'example';
   await f.run();
   assert.deepEqual(actions, ['open', 'submit', 'review:bot']);
+});
+
+test('Bulletin preference opens, repeated opens and skipped offers are logged in the console only', async () => {
+  const f = bulletinFixture();
+  for (let i = 0; i < 2; i++) {
+    f.useMessage('panel');
+    f.raw.customId = BULLETIN_VERIFY_BUTTON;
+    await f.run();
+  }
+  await f.click(BULLETIN_SKIP_ID);
+  assert.deepEqual(f.events, []);
+  assert.deepEqual(f.logged('bulletin_preferences_opened').map(line => [line.level, line.outcome, line.userId, line.interactionId]),
+    [['info', 'off', BULLETIN_TEST_USER, 'interaction-1']]);
+  assert.deepEqual(f.logged('bulletin_denied').map(line => line.outcome), ['cooldown']);
+  assert.deepEqual(f.logged('bulletin_offer_skipped').map(line => [line.level, line.userId]), [['debug', BULLETIN_TEST_USER]]);
+});
+
+test('page and staff-detail rate limits are logged in the console only', async () => {
+  const f = await lookupFixture();
+  f.deps.memberReport = async () => lookup;
+  await f.run();
+  f.useMessage(f.publicId);
+  await f.run();
+  f.useMessage(f.publicId);
+  f.raw.customId = memberDetailsId(f.raw.user.id, lookup.userId);
+  f.raw.memberPermissions = new PermissionsBitField(PermissionFlagsBits.ManageGuild);
+  await f.run();
+  assert.deepEqual(f.logged('member_lookup_denied').map(line => [line.outcome, line.targetUserId]),
+    [['page_rate_limited', lookup.userId], ['details_rate_limited', lookup.userId]]);
+  assert.match(messageText(f.replies.at(-1)), /before opening staff details again/);
+  assert.equal(f.events.length, 0);
+});
+
+function askFixture(prompt = 'private test question') {
+  const f = fixture('command');
+  f.raw.commandName = 'ask'; f.raw.prompt = prompt;
+  // Each run is a new interaction; the fixture otherwise keeps the previous one's response state.
+  const again = async () => {
+    f.raw.deferred = false; f.raw.replied = false; f.raw.ephemeral = null;
+    f.replies.length = 0; f.deleted.length = 0;
+    await f.run();
+  };
+  return { ...f, again };
+}
+
+test('Hall cooldown, busy and shutdown rejections answer privately before any public placeholder', async () => {
+  const f = askFixture();
+  let calls = 0;
+  const client = new HallClient('https://hall.example', 'test-hall-key', async () => {
+    calls++;
+    return Response.json({ reply: 'An answer.', memory: 'session' });
+  }, f.deps.now);
+  f.deps.hall = client;
+  await f.again();
+  assert.equal(calls, 1);
+  // Past the router's 5 s command cooldown, still inside Hall's 12 s cooldown.
+  f.advance(6_000);
+  await f.again();
+  f.advance(13_000);
+  client.close();
+  await f.again();
+  assert.equal(calls, 1);
+  for (const [outcome, cause] of [['rate_limited', 'local'], ['unavailable', 'aborted']] as const) {
+    const used = f.logged('command_used').find(line => line.outcome === outcome);
+    assert.ok(used, outcome);
+    const failed = f.logged('hall_request_failed').find(line => line.outcome === outcome)!;
+    assert.deepEqual([failed.level, failed.cause, failed.operation, failed.route], ['info', cause, 'chat', 'ask']);
+  }
+  assert.equal(f.raw.deferred, false);
+  assert.equal(f.replies.length, 1);
+  assert.equal((f.replies[0] as { flags: number }).flags, MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral);
+  assert.deepEqual(f.deleted, []);
+
+  const busy = askFixture();
+  busy.deps.hall = fakeHall({ reserve: () => { throw new HallError('busy', { reason: 'local' }); } });
+  await busy.again();
+  assert.equal(busy.raw.deferred, false);
+  assert.match(messageText(busy.replies[0]), /still working on other requests/);
+  assert.equal(busy.logged('command_used')[0]!.outcome, 'busy');
+});
+
+test('a reset refused by Hall’s cooldown is answered privately without deferring', async () => {
+  const f = fixture('command');
+  f.raw.commandName = 'ask'; f.raw.prompt = null; f.raw.resetContext = true;
+  f.deps.hall = fakeHall({ reserve: () => { throw new HallError('rate_limited', { reason: 'local' }); } });
+  await f.run();
+  assert.equal(f.raw.deferred, false);
+  assert.match(messageText(f.replies[0]), /Context could not be cleared/);
+  assert.deepEqual(f.logged('hall_context_reset').map(line => line.outcome), ['rate_limited']);
+  assert.deepEqual(f.logged('hall_request_failed').map(line => line.operation), ['reset']);
+});
+
+test('a Hall reservation is released when the defer fails, so the member is not left busy', async () => {
+  const f = askFixture();
+  const client = new HallClient('https://hall.example', 'test-hall-key', async () => assert.fail('No request after a failed defer'), f.deps.now);
+  f.deps.hall = client;
+  f.raw.deferReply = async () => { throw Object.assign(new Error('Unknown interaction'), { code: 10062 }); };
+  await f.run();
+  assert.equal(f.logged('interaction_failed').length, 1);
+  assert.equal(f.logged('interaction_expired').length, 1);
+  assert.doesNotThrow(() => client.reserve({ guildId: 'guild', channelId: 'commands', userId: 'member', private: false }, 'reset').release());
+});
+
+test('Hall requests log model, usage, cost, timing and references, never the prompt or the answer', async () => {
+  const f = askFixture('A private test question');
+  f.deps.hall = fakeHall({ ask: async () => ({ ...hallAnswer, reference: 'f0e4c2f7-6c3c-4d55-9b8c-58e8e8d6b5a1', model: 'gpt-6-luna',
+    usage: { inputTokens: 1_234, outputTokens: 340, costUsd: 0.0002934 }, webSearch: true }) });
+  await f.again();
+  assert.deepEqual(f.logged('hall_request_completed'), [{ level: 'info', interactionId: 'interaction-1', route: 'ask', userId: 'member',
+    channelId: 'commands', operation: 'chat', status: 200, durationMs: 1_234, requestId: hallAnswer.requestId,
+    reference: 'f0e4c2f7-6c3c-4d55-9b8c-58e8e8d6b5a1', model: 'gpt-6-luna', inputTokens: 1_234, outputTokens: 340,
+    costUsd: 0.0002934, webSearch: true, truncated: false, contextFresh: false, private: false, reset: false, pages: 1 }]);
+
+  const failed = askFixture('Another private question');
+  failed.deps.hall = fakeHall({ ask: async () => {
+    const error = new HallError('unavailable', { status: 503, reason: 'http', requestId: hallAnswer.requestId });
+    error.durationMs = 900;
+    throw error;
+  } });
+  await failed.again();
+  const [line] = failed.logged('hall_request_failed');
+  assert.deepEqual([line!.level, line!.outcome, line!.cause, line!.status, line!.requestId, line!.durationMs, line!.interactionId],
+    ['warn', 'unavailable', 'http', 503, hallAnswer.requestId, 900, 'interaction-1']);
+  assert.equal(failed.events.length, 0); // Outages other than a refused key or a spent budget stay in the console.
+  for (const logs of [f.logs, failed.logs]) {
+    const text = JSON.stringify(logs);
+    for (const secret of ['A private test question', 'Another private question', hallAnswer.reply]) assert.ok(!text.includes(secret));
+  }
+});
+
+test('a refused Hall key or spent budget alerts the logs channel at most once per kind per 30 minutes', async () => {
+  const f = askFixture();
+  let kind: 'access_denied' | 'limit' = 'access_denied';
+  f.deps.hall = fakeHall({ ask: async () => { throw new HallError(kind, { status: kind === 'limit' ? 503 : 401 }); } });
+  const ask = async () => { await f.again(); f.advance(6_000); };
+  await ask(); await ask();
+  kind = 'limit';
+  await ask(); await ask();
+  assert.deepEqual(f.events.map(event => [event.event, event.outcome, event.priority]),
+    [['hall_unavailable', 'access_denied', 'critical'], ['hall_unavailable', 'limit', 'critical']]);
+  assert.match(f.events[0]!.detail!, /HALLAI_API_KEY/);
+  assert.match(f.events[1]!.detail!, /spend limit/);
+  for (const event of f.events) assert.deepEqual([event.userId, event.channelId], [undefined, undefined]);
+  assert.equal(f.logged('hall_request_failed').length, 4);
+  f.advance(30 * 60_000);
+  await ask();
+  assert.equal(f.events.length, 3);
 });
