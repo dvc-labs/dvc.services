@@ -5,7 +5,7 @@ import { BulletinService } from './bulletin.js';
 import { CherryCreek } from './cherry-creek.js';
 import { syncCommands } from './commands.js';
 import { clientOptions, gatewayFailureHint } from './client-options.js';
-import { loadConfig, type Config } from './config.js';
+import { configSecrets, loadConfig, type Config } from './config.js';
 import { DiscordMinecrafterGateway, discordPanelRepository, logChannelChatCopyBlockReason, preflight } from './discord.js';
 import { SetupError } from './errors.js';
 import { HallClient } from './hall.js';
@@ -16,6 +16,7 @@ import { Blocker, cherrySetupProblem, gatewayReady, InFlight, loggingGapEvent, o
 import { errorFrames, errorSummary, Logger, MIN_REDACTED_SECRET_LENGTH } from './logger.js';
 import { loadMemberReport } from './member.js';
 import { MessageActivity } from './message-activity.js';
+import { memberRoleWarning } from './policy.js';
 import { ensureVerificationPanel, type VerificationPanelResult } from './panel.js';
 import { InteractionRouter } from './router.js';
 import { BotState } from './state.js';
@@ -26,12 +27,12 @@ let config: Config;
 try { config = loadConfig(); }
 catch (error) {
   // A normal line (timestamp, level), still redacting the secrets in case a future message ever echoes one.
-  new Logger('info', [process.env.DISCORD_TOKEN?.trim(), process.env.HALLAI_API_KEY?.trim()]).write('error',
+  new Logger('info', configSecrets()).write('error',
     'configuration_invalid', { detail: error instanceof SetupError ? error.message : errorSummary(error) });
   process.exit(1);
 }
 
-const logger = new Logger(config.logLevel, [config.token, config.hallApiKey]);
+const logger = new Logger(config.logLevel, [config.token, config.hallApiKey], { format: config.logFormat });
 if (config.hallApiKey && config.hallApiKey.length < MIN_REDACTED_SECRET_LENGTH) {
   logger.write('warn', 'hall_key_not_redacted', { detail: `HALLAI_API_KEY is shorter than ${MIN_REDACTED_SECRET_LENGTH} `
     + 'characters, so console logs cannot redact it safely. Use a longer key in the Worker and here.' });
@@ -92,7 +93,7 @@ async function shutdown(reason: string, code: number): Promise<void> {
   hall?.close();
   await runShutdown(logger, { reason, code, exit: exitCode => process.exit(exitCode), steps: [
     ['announce', () => audit.record({ event: 'bot_stopping', title: 'dvc.services stopping', outcome: reason,
-      priority: 'critical', level: code === 0 ? 'info' : 'warn' })],
+      priority: 'critical', level: code === 0 ? 'info' : 'warn', consoleFields: { pendingLogCards: audit.pending } })],
     // Before the flushes: a finishing handler may still record a log card.
     ['interactions', async () => {
       const pending = await handlers.settle(SHUTDOWN_INTERACTION_WAIT_MS);
@@ -114,6 +115,15 @@ async function initialise(readyClient: Client<true>): Promise<void> {
   if (halted()) return;
   const chatCopyBlockReason = () => logChannelChatCopyBlockReason(resources.guild, resources.logsChannel, config);
   audit.setSink(discordAuditSink(resources.logsChannel, chatCopyBlockReason));
+  for (const [roleId, label] of [[config.verificationRoleId, 'verification'], [config.bulletinRoleId, 'Bulletin'],
+    [config.minecrafterRoleId, 'Minecrafter']] as const) {
+    const role = roleId ? resources.guild.roles.cache.get(roleId) : undefined;
+    const warning = role ? memberRoleWarning(role, label) : undefined;
+    if (roleId && warning) {
+      audit.record({ event: 'role_permission_warning', title: 'Role permission to review', outcome: 'mention_everyone',
+        roleId, detail: warning, priority: 'important', level: 'warn' });
+    }
+  }
   if (config.messageLogContent && chatCopyBlockReason()) {
     logger.write('warn', 'message_log_copies_hidden', {
       detail: 'Keep LOGS_CHANNEL_ID private. Chat text is withheld while @everyone or an ordinary member role can see it.',
@@ -130,11 +140,20 @@ async function initialise(readyClient: Client<true>): Promise<void> {
   try {
     state = new BotState(config.dataDir);
     bulletinRetired = state.hasMarker(marker);
+    const stats = state.stats();
+    logger.write(stats.journalMode === 'wal' ? 'info' : 'warn', 'storage_ready', { ...stats });
   }
   catch (error) {
     try { state?.close(); } catch { /* Keep the storage error useful. */ }
     state = undefined;
     audit.record(storageUnavailableEvent(error));
+  }
+  if (state && config.approvalRetentionDays !== undefined) {
+    // Only approvals whose announcement was recorded; unfinished ones stay for staff to reconcile.
+    try {
+      const removed = state.purgeCompletedApprovals(Date.now() - config.approvalRetentionDays * 86_400_000);
+      logger.write('info', 'approvals_purged', { removed, retentionDays: config.approvalRetentionDays });
+    } catch (error) { logger.write('warn', 'approvals_purge_failed', { error: errorSummary(error) }); }
   }
   let cherryStatus: CherryStatus = resources.cherryChannels ? 'disabled_setup' : 'off';
   if (resources.cherryChannels) {
@@ -232,6 +251,7 @@ function observe(event: string, task: () => void): void {
 client.on(Events.GuildMemberAdd, member => observe('member_join_log_failed', () => activity.joined(member)));
 client.on(Events.GuildMemberRemove, member => observe('member_leave_log_failed', () => activity.left(member)));
 client.on(Events.GuildMemberUpdate, (before, after) => observe('member_update_log_failed', () => activity.updated(before, after)));
+client.on(Events.UserUpdate, (before, after) => observe('profile_log_failed', () => activity.profileChanged(before, after)));
 client.on(Events.GuildUpdate, (before, after) => observe('guild_update_log_failed', () => activity.guildUpdated(before, after)));
 client.on(Events.GuildAuditLogEntryCreate, (entry, guild) => observe('server_audit_log_failed', () => activity.auditEntry(entry, guild)));
 client.on(Events.VoiceStateUpdate, (before, after) => observe('voice_log_failed', () => activity.voiceChanged(before, after)));

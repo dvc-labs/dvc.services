@@ -62,6 +62,9 @@ For Discord-facing changes, manually test in the separate server:
 - `/verification` requires Manage Server permission and reuses the panel.
 - Restarting keeps a usable panel without adding another.
 - Edit, delete, and bulk-delete sample guild messages. Check the author, channel, and staff text copies, including unavailable text after restart. No copied chat appears in console logs. Trigger a test native AutoMod rule and look for its named audit card.
+- Edit a message in a channel the verification role cannot view and confirm the card says why no text was copied. After a restart, pin an older edited message and confirm no edit card appears. Join with a test account younger than seven days and confirm the New account flag and username. Change a test member's username or display name and confirm the Profile changed card.
+- Delete the verification panel and confirm the critical *Verification panel deleted* card; `/verification` posts a new one. Give the verification role Mention @everyone and restart to see the *Role permission to review* card, then remove it again.
+- Remove the bot's access to the logs channel, trigger a few events, and restore it: the console shows one `logcard_channel_unavailable` line, and the channel gets *Discord logging restored* followed by the held cards.
 - Check the Paper code block with a 16-character Java name on a narrow Discord window. Verify the Cherry Creek links and both welcome DM button emojis in the test app.
 
 Describe what you checked in the pull request, including anything you could not run.
@@ -77,6 +80,6 @@ Actions are pinned to commit SHAs with their version in a comment. The base imag
 
 ## Release notes
 
-Document user-visible changes in the README's release section. The bot reads its version from `package.json`; keep the lockfile, README badge, and release documentation consistent when bumping it. The container smoke check reads the expected version from the checkout's `package.json` automatically.
+Document user-visible changes in the README's release section, including upgrade steps when operators must act. The bot reads its version from `package.json`; keep the lockfile, README badge, and release documentation consistent when bumping it. `tests/release.test.ts` fails until `package.json`, `package-lock.json` (top level and `packages[""]`), the README version badge, and SECURITY.md's `<major>.<minor>.x` all name the same release. The container smoke check reads the expected version from the checkout's `package.json` automatically.
 
 By contributing, you agree that your contribution is licensed under the repository's [MIT licence](LICENSE).

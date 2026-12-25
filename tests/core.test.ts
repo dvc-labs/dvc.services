@@ -7,7 +7,7 @@ import { REQUIRED_GATEWAY_INTENTS, clientOptions, gatewayFailureHint } from '../
 import { commands } from '../src/commands.js';
 import { loadConfig, parseHealthHost, parsePort } from '../src/config.js';
 import { errorFrames, errorSummary } from '../src/logger.js';
-import { assertSafeMemberRole, Cooldown, hasEnabledButton, isTrustedVerificationButton, VERIFY_CUSTOM_ID } from '../src/policy.js';
+import { assertSafeMemberRole, memberRoleWarning, Cooldown, hasEnabledButton, isTrustedVerificationButton, VERIFY_CUSTOM_ID } from '../src/policy.js';
 import { verificationPanel } from '../src/ui.js';
 import { BRAND_COLOR, CHERRY_CREEK_EMOJI, SUPPORTED_NODE_MAJOR, VERSION } from '../src/version.js';
 import { TEST_MINECRAFT_CHANNEL_ID as minecraft, TEST_MOD_CHANNEL_ID as mod } from './helpers.js';
@@ -158,18 +158,18 @@ test('the optional Hall connection accepts an HTTPS origin and rejects credentia
   }
 });
 
-test('roles handed out on a click cannot ping everyone or read server insights or monetisation data', () => {
+test('roles handed out on a click cannot read server insights or monetisation data, and a ping-everyone role only warns', () => {
   const role = (permission: bigint) => ({ id: 'members', managed: false,
     permissions: new PermissionsBitField([PermissionFlagsBits.ViewChannel, permission]) });
-  assert.throws(() => assertSafeMemberRole(role(PermissionFlagsBits.MentionEveryone), 'guild', 'Minecrafter'),
-    { name: 'SetupError', message: /^Remove Mention @everyone, @here, and All Roles from the Minecrafter role/ });
+  // Discord's historical default member set includes Mention Everyone: refusing it would park the bot at upgrade time.
+  assert.doesNotThrow(() => assertSafeMemberRole({ ...role(0n), permissions: new PermissionsBitField(PermissionsBitField.Default) }, 'guild'));
+  assert.match(memberRoleWarning(role(PermissionFlagsBits.MentionEveryone), 'Minecrafter')!,
+    /^Remove Mention @everyone, @here, and All Roles from the Minecrafter role/);
+  assert.equal(memberRoleWarning(role(PermissionFlagsBits.SendMessages), 'verification'), undefined);
   assert.throws(() => assertSafeMemberRole(role(PermissionFlagsBits.ViewGuildInsights), 'guild'),
     { name: 'SetupError', message: /View Server Insights/ });
   assert.throws(() => assertSafeMemberRole(role(PermissionFlagsBits.ViewCreatorMonetizationAnalytics), 'guild', 'Bulletin'),
     { name: 'SetupError', message: /^Remove View Creator Monetization Analytics from the Bulletin role/ });
-  // Discord's historical default member set includes Mention Everyone, so such a role is refused too.
-  assert.throws(() => assertSafeMemberRole({ ...role(0n), permissions: new PermissionsBitField(PermissionsBitField.Default) }, 'guild'),
-    { message: /Mention @everyone/ });
 });
 
 for (const name of ['PinMessages', 'BypassSlowmode'] as const) {

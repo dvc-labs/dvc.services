@@ -36,7 +36,7 @@ export function testConfig(): Config {
     verificationMessageId: undefined, bulletinRoleId: undefined, modChannelId: undefined, minecraftChannelId: undefined,
     minecrafterRoleId: undefined, dataDir: '/unused/test/data',
     hallWorkerUrl: undefined, hallApiKey: undefined,
-    port: 8080, logLevel: 'error', emoji: DVC_EMOJI, cherryCreekEmoji: CHERRY_CREEK_EMOJI };
+    port: 8080, healthHost: '0.0.0.0', logLevel: 'error', logFormat: 'json', emoji: DVC_EMOJI, cherryCreekEmoji: CHERRY_CREEK_EMOJI };
 }
 
 export type LogLine = Record<string, unknown> & { level: LogLevel; event: string };

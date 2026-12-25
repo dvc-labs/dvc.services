@@ -28,14 +28,18 @@ export interface Config {
   readonly logLevel: LogLevel;
   readonly emoji: string;
   readonly cherryCreekEmoji: string;
-  // loadConfig always sets healthHost and logFormat; they are optional so hand-built test configs can omit them.
-  readonly healthHost?: string;
-  readonly logFormat?: LogFormat;
+  readonly healthHost: string;
+  readonly logFormat: LogFormat;
   // Unset keeps Cherry Creek approval rows for as long as the database exists.
   readonly approvalRetentionDays?: number;
 }
 
 const DEFAULT_HEALTH_HOST = '0.0.0.0';
+
+// Values to redact even when the configuration is invalid and no Config exists.
+export function configSecrets(env: NodeJS.ProcessEnv = process.env): string[] {
+  return [env.DISCORD_TOKEN?.trim(), env.HALLAI_API_KEY?.trim()].filter((value): value is string => !!value);
+}
 const MAX_RETENTION_DAYS = 36_500;
 
 function snowflake(env: NodeJS.ProcessEnv, key: string): string {

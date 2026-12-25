@@ -809,7 +809,7 @@ test('a second moderator who completes an Accept is credited, and the first stay
   const receipt = messageText(f.edits.at(-1));
   assert.ok(receipt.includes('**Reviewed by**\n<@' + OTHER_MODERATOR + '> · <t:' + seconds(f.now()) + ':f>'));
   assert.ok(receipt.includes('**Approved by**\n<@' + MODERATOR + '> · <t:' + seconds(approvedAt) + ':f>'));
-  assert.match(String(f.log.find('cherry_request_reviewed')?.context), new RegExp('Approved by: <@' + MODERATOR + '>'));
+  assert.match(String(f.log.find('cherry_request_reviewed')?.context), new RegExp('Approved by: user:' + MODERATOR));
 
   // The same moderator retrying keeps a single credit at the original approval time.
   const same = fixture(); await same.submit();
