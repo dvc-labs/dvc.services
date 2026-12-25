@@ -1,9 +1,13 @@
 version: 2
+# Every ecosystem waits a week before proposing a new release, so a compromised version is usually pulled before it
+# arrives here. Security updates skip the wait.
 updates:
   - package-ecosystem: npm
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     ignore:
       # Keep compile-time Node APIs aligned with the supported Node 26 runtime.
@@ -12,10 +16,15 @@ updates:
     groups:
       development-dependencies:
         dependency-type: development
+  # The image of the bot, and in /.github the images of the tools that CI runs.
   - package-ecosystem: docker
-    directory: /
+    directories:
+      - /
+      - /.github
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     ignore:
       # Runtime major upgrades need an explicit LTS/support review.
       - dependency-name: node
@@ -24,3 +33,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      # CodeQL refuses to run when its steps differ in version, so init and analyze come in one pull request.
+      codeql-action:
+        patterns:
+          - github/codeql-action*

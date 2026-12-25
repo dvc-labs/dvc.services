@@ -19,8 +19,10 @@
     "start": "node --max-old-space-size=256 --env-file-if-exists=.env dist/index.js",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test tests/*.test.ts",
+    "test:coverage": "node --enable-source-maps --import tsx --test --experimental-test-coverage --test-coverage-include=\"src/**\" --test-coverage-include-all --test-coverage-lines=94 --test-coverage-branches=88 --test-coverage-functions=88 tests/*.test.ts",
     "check": "npm run typecheck && npm test && npm run build",
-    "healthcheck": "node dist/healthcheck.js"
+    "healthcheck": "node dist/healthcheck.js",
+    "hooks": "git config core.hooksPath .githooks"
   },
   "dependencies": {
     "discord.js": "14.29.0"
@@ -28,6 +30,7 @@
   "devDependencies": {
     "@types/node": "26.6.12",
     "tsx": "4.23.16",
-    "typescript": "7.1.2"
+    "typescript": "7.1.2",
+    "yaml": "2.9.1"
   }
 }

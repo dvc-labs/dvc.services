@@ -18,10 +18,13 @@ ENV NODE_ENV=production \
     NODE_OPTIONS=--max-old-space-size=256 \
     DATA_DIR=/data
 WORKDIR /app
-COPY --chown=node:node package.json package-lock.json LICENSE ./
-COPY --from=production-dependencies --chown=node:node /app/node_modules ./node_modules
-COPY --from=build --chown=node:node /app/dist ./dist
-RUN install -d -m 0700 -o node -g node /data
+# The bot never runs npm, so the runtime image ships without it. The app files below stay owned by root:
+# the node user can read its code but not rewrite it, even where the root filesystem is writable. Only /data is.
+RUN rm -rf /usr/local/lib/node_modules /usr/local/bin/npm /usr/local/bin/npx \
+    && install -d -m 0700 -o node -g node /data
+COPY package.json package-lock.json LICENSE ./
+COPY --from=production-dependencies /app/node_modules ./node_modules
+COPY --from=build /app/dist ./dist
 USER node
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \

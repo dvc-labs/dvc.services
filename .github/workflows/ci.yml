@@ -1,36 +1,76 @@
 name: CI
 
+# Feature branches run through their pull request, so each commit runs once. The weekly run finds new advisories
+# for dependencies and an image that did not change.
 on:
-  push:
-    branches: [main, 'feat/**', 'fix/**']
   pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
+  schedule:
+    - cron: '23 5 * * 1'
 
 permissions:
   contents: read
 
+# The event is part of the group, so the weekly run never cancels or replaces a push to main.
+# Only a pull request cancels its own outdated run.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # The engines floor in package.json and the newest Node 26.
+        node-version: ['26.12.0', '26']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '26'
+          node-version: ${{ matrix.node-version }}
           cache: npm
+      # The tests of the pre-commit hook run the real scanner, from the image that the secrets job uses.
+      - name: Install gitleaks
+        run: |
+          image=$(awk '$4 == "gitleaks" { print $2 }' .github/tools.Dockerfile)
+          container=$(docker create "$image")
+          mkdir "$RUNNER_TEMP/bin"
+          docker cp "$container:/usr/bin/gitleaks" "$RUNNER_TEMP/bin/gitleaks"
+          docker rm "$container"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - run: npm ci --ignore-scripts
-      - run: npm run check
+      - run: npm audit signatures
+      # npm run check, with the tests measured against the coverage floor.
+      - run: npm run typecheck
+      - run: npm run test:coverage
+      - run: npm run build
       - run: npm audit --omit=dev --audit-level=high
 
+  secrets:
+    # History only changes with a push, and pushes are scanned.
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan the whole history for secrets
+        run: |
+          image=$(awk '$4 == "gitleaks" { print $2 }' .github/tools.Dockerfile)
+          docker run --rm --user "$(id -u):$(id -g)" --volume "$PWD:/repo:ro" "$image" \
+            git --redact --no-banner --config /repo/.github/gitleaks.toml /repo
+
   container:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -43,6 +83,46 @@ jobs:
           test "$(docker run --rm --entrypoint id dvc-services:ci -u)" != "0"
           docker run --rm --entrypoint node dvc-services:ci --input-type=module -e "import { VERSION } from './dist/version.js'; import 'discord.js'; if (VERSION !== process.argv[1]) process.exit(1);" "$expected_version"
           docker run --rm --entrypoint node dvc-services:ci --input-type=module -e "import { existsSync } from 'node:fs'; if (existsSync('.env') || existsSync('node_modules/typescript')) process.exit(1);"
+          # Only the runtime files, owned by root so the bot cannot rewrite its own code, and no package manager.
+          test "$(docker run --rm --entrypoint ls dvc-services:ci -A /app | tr '\n' ' ')" = "LICENSE dist node_modules package-lock.json package.json "
+          test -z "$(docker run --rm --entrypoint find dvc-services:ci /app -writable)"
+          docker run --rm --entrypoint sh dvc-services:ci -c '! command -v npm && ! command -v npx && test ! -e /usr/local/lib/node_modules'
+          # Settings come from the environment at runtime and never from the image.
+          docker image inspect dvc-services:ci --format '{{json .Config.Env}}' | node --input-type=module -e "
+            import { text } from 'node:stream/consumers';
+            const allowed = new Set(['PATH', 'NODE_VERSION', 'NODE_ENV', 'TZ', 'PORT', 'NODE_OPTIONS', 'DATA_DIR']);
+            const unexpected = JSON.parse(await text(process.stdin)).map(entry => entry.split('=')[0]).filter(name => !allowed.has(name));
+            if (unexpected.length) { console.error('Unexpected image ENV:', unexpected.join(', ')); process.exit(1); }"
+      - name: Check that the image refuses to start without settings
+        run: |
+          code=0
+          output=$(docker run --rm dvc-services:ci 2>&1) || code=$?
+          echo "$output"
+          test "$code" -eq 1
+          grep -q '"event":"configuration_invalid"' <<< "$output"
+          grep -q 'DISCORD_TOKEN' <<< "$output"
+      # The boot tests' preload replaces Discord login, so the image starts offline. Bare imports in it resolve from
+      # /app/node_modules.
+      - name: Check offline start-up, health check, and shutdown
+        run: |
+          container=$(docker run --detach --read-only --tmpfs /data:uid=1000,gid=1000,mode=0700 \
+            --volume "$PWD/tests/fixtures/offline-login.mjs:/app/offline-login.mjs:ro" \
+            --env LOGIN_MODE=hang --env DISCORD_TOKEN=offline-ci-token \
+            --env GUILD_ID=111111111111111111 --env APPLICATION_ID=222222222222222222 \
+            --env VERIFICATION_ROLE_ID=333333333333333333 --env VERIFICATION_CHANNEL_ID=444444444444444444 \
+            --env COMMANDS_CHANNEL_ID=555555555555555555 --env LOGS_CHANNEL_ID=666666666666666666 \
+            dvc-services:ci node --import ./offline-login.mjs dist/index.js)
+          trap 'docker rm --force "$container" >/dev/null' EXIT
+          for _ in $(seq 1 50); do
+            docker logs "$container" 2>&1 | grep -q '"event":"bot_starting"' && break
+            sleep 0.2
+          done
+          docker logs "$container" 2>&1 | grep -q '"event":"bot_starting"'
+          # Not ready while Discord login is pending, so the HEALTHCHECK command fails.
+          if docker exec "$container" node dist/healthcheck.js; then exit 1; fi
+          docker stop --timeout 10 "$container"
+          test "$(docker inspect "$container" --format '{{.State.ExitCode}}')" = "0"
+          docker logs "$container" 2>&1 | grep -q '"event":"bot_stopping"'
       - name: Check persistent state across container replacement
         run: |
           volume="dvc-services-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -50,3 +130,21 @@ jobs:
           trap 'docker volume rm "$volume" >/dev/null' EXIT
           docker run --rm --read-only --mount "type=volume,source=$volume,target=/data" --entrypoint node dvc-services:ci --input-type=module -e "import { BotState } from './dist/state.js'; const state = new BotState(process.env.DATA_DIR); state.mark('ci'); state.close();"
           docker run --rm --read-only --mount "type=volume,source=$volume,target=/data" --entrypoint node dvc-services:ci --input-type=module -e "import { BotState } from './dist/state.js'; const state = new BotState(process.env.DATA_DIR); if (!state.hasMarker('ci')) process.exit(1); state.close();"
+      # compose.yaml requires a .env, so the safe template stands in for it.
+      - name: Check compose.yaml
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+      # The scanner reads a saved copy of the image, so it never gets the Docker socket.
+      - name: Scan the image
+        run: |
+          scanner=$(awk '$4 == "trivy" { print $2 }' .github/tools.Dockerfile)
+          # Docker Hub now and then refuses a download for a moment.
+          docker pull --quiet "$scanner" || { sleep 30; docker pull --quiet "$scanner"; }
+          docker save dvc-services:ci --output "$RUNNER_TEMP/image.tar"
+          scan() {
+            docker run --rm --volume "$RUNNER_TEMP/image.tar:/image.tar:ro" "$scanner" \
+              image --input /image.tar --no-progress --exit-code 1 "$@"
+          }
+          scan --scanners secret --image-config-scanners secret
+          scan --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed

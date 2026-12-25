@@ -4,16 +4,19 @@ Small, focused improvements are welcome. Open an issue to discuss larger feature
 
 ## Development setup
 
-Use Node.js 26.x LTS, at least 26.12.0, and npm. Create a **separate Discord application and test server**; never use the production token while another instance is online. Replace every Discord ID in your local environment with the corresponding test-server value.
+Use Node.js 26.x LTS, at least 26.12.0, npm, and [gitleaks](https://github.com/gitleaks/gitleaks) (for example `brew install gitleaks`). Create a **separate Discord application and test server**; never use the production token while another instance is online. Replace every Discord ID in your local environment with the corresponding test-server value.
 
 ```bash
 git clone https://github.com/dvc-labs/dvc.services.git
 cd dvc.services
 cp .env.example .env
 npm ci --ignore-scripts
+npm run hooks
 npm run check
 npm run dev
 ```
+
+`npm ci --ignore-scripts` skips lifecycle scripts, so `npm run hooks` installs the Git hooks explicitly. It sets `core.hooksPath` to `.githooks`, whose pre-commit hook runs gitleaks on the staged changes with the rules in `.github/gitleaks.toml`. The hook refuses a commit that contains something secret-shaped, such as a Discord bot token, without printing the value. It also refuses every commit while gitleaks is missing. The test suite runs the real hook, so `npm run check` needs gitleaks on your `PATH` too.
 
 Configure guild installation with `bot` and `applications.commands`. Give the bot access to configured channels, Read Message History, and View Audit Log; place its role above the ordinary verification role. Enable Presence and Server Members. Set `MESSAGE_LOG_CONTENT=false` for metadata-only testing, or turn on Message Content and use a private logs channel to test text copies. Use `DVC_EMOJI=none` and `CHERRY_CREEK_EMOJI=none` or emojis owned by your test app. Do not commit `.env`, tokens, raw error objects, or private logs.
 
@@ -34,11 +37,13 @@ Configure guild installation with `bot` and `applications.commands`. Give the bo
 
 ```bash
 npm run check
+npm run test:coverage
+npm audit signatures
 npm audit --omit=dev --audit-level=high
 docker build -t dvc-services:test .
 ```
 
-The test suite uses mocks and a local HTTP server; it requires no Discord token. Add meaningful tests for changes to authorization, role assignment, repeated-click handling, panel recovery, configuration, or log/error behavior. Tests should check outcomes and failure boundaries rather than repeat implementation details.
+The test suite uses mocks and a local HTTP server; it requires no Discord token. `npm run test:coverage` runs the same tests and fails when line, branch, or function coverage of `src/` drops below the floor in `package.json`. Raise the floor when coverage improves; never lower it to make a change pass. Besides the bot itself, the tests check the repository: the workflows, Dependabot, the Dockerfile, `compose.yaml`, `.env.example` against the variables `src/config.ts` reads, `.gitignore` and `.dockerignore`, and the version in `package.json`, `package-lock.json`, the README badge, and SECURITY.md. They also reject focused or skipped tests (`.only`, `.skip`, `.todo`, or those options), and any `process.env` read outside `src/config.ts` and `src/healthcheck.ts`. When one of these fails, fix the file it names rather than the test, unless the rule itself should change. Add meaningful tests for changes to authorization, role assignment, repeated-click handling, panel recovery, configuration, or log/error behavior. Tests should check outcomes and failure boundaries rather than repeat implementation details.
 
 For Discord-facing changes, manually test in the separate server:
 
@@ -59,7 +64,16 @@ For Discord-facing changes, manually test in the separate server:
 - Edit, delete, and bulk-delete sample guild messages. Check the author, channel, and staff text copies, including unavailable text after restart. No copied chat appears in console logs. Trigger a test native AutoMod rule and look for its named audit card.
 - Check the Paper code block with a 16-character Java name on a narrow Discord window. Verify the Cherry Creek links and both welcome DM button emojis in the test app.
 
-Describe what you checked in the pull request, including anything you could not run. CI builds the image and checks that the non-root runtime can reopen saved state on a named volume. No production secrets should be added to GitHub Actions.
+Describe what you checked in the pull request, including anything you could not run.
+
+CI runs on every pull request, on pushes to `main`, on demand, and weekly, so new advisories surface even when nothing changed. A newer run of the same pull request cancels the older one. Other events never cancel each other.
+
+- **check** runs on Node 26.12.0 (the `engines` floor) and on the newest Node 26. It installs without scripts, verifies registry signatures with `npm audit signatures`, and typechecks. It then runs the tests under the coverage floor, builds, and fails on high-severity advisories in production dependencies.
+- **secrets** scans the whole Git history with gitleaks and redacts what it finds. It runs on pushes and pull requests; the weekly run skips it because history only changes with a push.
+- **container** builds the image and checks that it runs as a non-root user and holds only the runtime files. The `node` user cannot write those files, npm and npx are absent, and the image bakes in no settings. It also checks that the image exits naming `DISCORD_TOKEN` when started without settings. The container starts offline, fails its health check before login, and stops cleanly on SIGTERM. The non-root runtime can reopen saved state on a named volume. `compose.yaml` is validated with the safe `.env.example` template. Trivy then scans a saved copy of the image for secrets and for fixable HIGH or CRITICAL vulnerabilities; it never gets the Docker socket.
+- **CodeQL** analyses the TypeScript and the workflows themselves.
+
+Actions are pinned to commit SHAs with their version in a comment. The base image and the gitleaks and Trivy images (in `.github/tools.Dockerfile`) are pinned by version and digest. Dependabot proposes updates for all of them after a 7-day cooldown, and never a new Node major. No production secrets should be added to GitHub Actions; no workflow uses any.
 
 ## Release notes
 

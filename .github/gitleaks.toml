@@ -1,0 +1,11 @@
+# gitleaks' own rules, plus the shape of the Discord bot token this repository must never hold.
+# The pre-commit hook and the secrets job in CI both read this file.
+[extend]
+useDefault = true
+
+[[rules]]
+id = "discord-bot-token"
+description = "Discord bot token"
+# A base64url user ID, a timestamp and an HMAC. The default rules only find one next to a word such as token.
+regex = '''\b[MNO][A-Za-z0-9_-]{22,26}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,40}\b'''
+entropy = 3.5

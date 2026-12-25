@@ -1,0 +1,11 @@
+#!/bin/sh
+# Refuses a commit whose staged changes contain something that looks like a secret. Install with `npm run hooks`.
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "pre-commit: gitleaks is not installed, so nothing can be checked for secrets." >&2
+  echo "Install gitleaks and commit again." >&2
+  exit 1
+fi
+
+# Git runs hooks from the top of the working tree.
+exec gitleaks git --pre-commit --staged --redact --verbose --no-banner --config .github/gitleaks.toml
