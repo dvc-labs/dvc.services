@@ -1060,7 +1060,7 @@ test('a reset refused by Hall’s cooldown is answered privately without deferri
   assert.deepEqual(f.logged('hall_request_failed').map(line => line.operation), ['reset']);
 });
 
-test('a Hall reservation is released when the defer fails, so the member is not left busy', async () => {
+test('a Hall reservation is released when the defer fails, so the member is neither busy nor cooling down', async () => {
   const f = askFixture();
   const client = new HallClient('https://hall.example', 'test-hall-key', async () => assert.fail('No request after a failed defer'), f.deps.now);
   f.deps.hall = client;
@@ -1068,7 +1068,8 @@ test('a Hall reservation is released when the defer fails, so the member is not 
   await f.run();
   assert.equal(f.logged('interaction_failed').length, 1);
   assert.equal(f.logged('interaction_expired').length, 1);
-  assert.doesNotThrow(() => client.reserve({ guildId: 'guild', channelId: 'commands', userId: 'member', private: false }, 'reset').release());
+  // The same operation: no request started, so the retry is not told to wait.
+  assert.doesNotThrow(() => client.reserve({ guildId: 'guild', channelId: 'commands', userId: 'member', private: false }, 'chat').release());
 });
 
 test('Hall requests log model, usage, cost, timing and references, never the prompt or the answer', async () => {

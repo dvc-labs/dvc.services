@@ -41,19 +41,86 @@ function sourceLinks(text: string): { start: number; end: number }[] {
   return spans;
 }
 
-function answerPages(text: string, firstSize: number): string[] {
-  // Very long citations cannot fit on a card. Render them as inert text without
-  // requiring file attachments or cutting a live link at an arbitrary boundary.
+// Very long citations cannot fit on a card. Render them as inert text without requiring file attachments or
+// cutting a live link at an arbitrary boundary. This runs before code blocks are found, as it escapes backticks.
+function inertLongLinks(text: string): string {
   for (const span of sourceLinks(text).filter(link => link.end - link.start > PAGE_SIZE - 48).reverse()) {
-    const literal = displayText(text.slice(span.start, span.end), span.end - span.start);
-    text = text.slice(0, span.start) + literal + text.slice(span.end);
+    text = text.slice(0, span.start) + displayText(text.slice(span.start, span.end), span.end - span.start) + text.slice(span.end);
   }
+  return text;
+}
+
+// Offsets of a code block: its opening ```, the first and past-the-last character of its content, past its closing ```.
+interface CodeBlock { start: number; content: number; contentEnd: number; end: number; language: string }
+
+// Discord's code block rule: ``` opens a block that the first later ``` closes once the block holds some text.
+const BLOCK = /```(?:([a-z0-9_+\-.#]+?)\n)?\n*([^\n][\s\S]*?)\n*```/diy;
+// Where a block starts also depends on rules the bot can only approximate: an escape, a link, a URL or inline
+// code can hide a ```. So a block stays verbatim only if three readings agree on it: any ``` can open one; those
+// rules hide their backticks first; only a ``` at the start of a line (after indentation, quote or list markers)
+// opens one. Text the readings disagree on is rewritten like prose, which at worst shows a marker inside code.
+const READINGS = [
+  /(?<fence>```)/g,
+  /\\[^\da-z\s]|\[[^[\]\n]*\]\([^()\s]*\)|https?:\/\/[^\s<]+|(?<fence>```)|(?<run>`+)[\s\S]*?[^`]\k<run>(?!`)/gi,
+  /^(?:[ \t>]|[-*+][ \t]|\d{1,9}[.)][ \t])*(?<fence>```)/gm,
+];
+
+function codeBlocks(text: string): CodeBlock[] {
+  const [all, ...others] = READINGS.map(reading => {
+    const blocks = new Map<string, CodeBlock>();
+    reading.lastIndex = 0;
+    for (let match = reading.exec(text); match; match = reading.exec(text)) {
+      if (!match.groups?.fence) continue;
+      const start = match.index + match[0].length - 3;
+      BLOCK.lastIndex = start;
+      const block = BLOCK.exec(text);
+      if (!block) { reading.lastIndex = start + 1; continue; }
+      const [content, contentEnd] = block.indices![2]!;
+      // The language reopens the block on each continuation card, so a long one is cut short.
+      blocks.set(`${start}:${BLOCK.lastIndex}`, { start, content, contentEnd, end: BLOCK.lastIndex,
+        language: (block[1] ?? '').slice(0, 32) });
+      reading.lastIndex = BLOCK.lastIndex;
+    }
+    return blocks;
+  });
+  return [...all!].filter(([key]) => others.every(blocks => blocks.has(key))).map(([, block]) => block);
+}
+
+// Code blocks are shown verbatim, so only the text around them is rewritten. The blocks are returned at their
+// new offsets, so answerPages() splits along exactly the blocks that were left alone.
+function outsideFences(text: string, rewrite: (plain: string) => string): { text: string; blocks: CodeBlock[] } {
+  // A reply that stops inside a code block (Hall's reply limit) keeps the rest as code instead of Markdown.
+  const closed = `${text}\n\`\`\``;
+  let blocks = codeBlocks(closed);
+  if (blocks.at(-1)?.end === closed.length) text = closed;
+  else blocks = codeBlocks(text);
+  // Each block is a NUL while the rest is rewritten, so the rules still see where its lines start and end.
+  const parts = rewrite(blocks.reduceRight((rest, block) => rest.slice(0, block.start) + '\0' + rest.slice(block.end), text))
+    .split('\0');
+  let output = parts[0]!;
+  const moved = blocks.map((block, index) => {
+    const shift = output.length - block.start;
+    output += text.slice(block.start, block.end) + parts[index + 1]!;
+    return { ...block, start: block.start + shift, content: block.content + shift,
+      contentEnd: block.contentEnd + shift, end: block.end + shift };
+  });
+  return { text: output, blocks: moved };
+}
+
+// A heading or subtext marker also counts after a quote, a bullet or a number: Discord renders it there too.
+const LINE_LEAD = String.raw`^([ \t]*(?:>{1,3}[ \t]*|[-*+][ \t]+|\d{1,9}[.)][ \t]+)?)`;
+const SUBTEXT = new RegExp(`${LINE_LEAD}-#`, 'gm');
+const HEADING = new RegExp(String.raw`${LINE_LEAD}#{1,3}[ \t]+(\S.*?)[ \t]*$`, 'gm');
+const PAGE_START = new RegExp(`${LINE_LEAD}(-?#)`);
+
+function answerPages(text: string, blocks: readonly CodeBlock[], firstSize: number): string[] {
   const links = sourceLinks(text);
+  const inside = (at: number) => blocks.find(block => block.start < at && at < block.end);
   const pages: string[] = [];
   let offset = 0;
-  let fence: string | null = null;
   while (offset < text.length && pages.length < MAX_PAGES) {
-    const prefix = fence === null ? '' : `\`\`\`${fence}\n`;
+    const open = inside(offset);
+    const prefix = open ? `\`\`\`${open.language}\n` : '';
     const limit = (pages.length ? PAGE_SIZE : firstSize) - prefix.length - 5;
     let end = Math.min(offset + limit, text.length);
     if (end < text.length) {
@@ -75,15 +142,18 @@ function answerPages(text: string, firstSize: number): string[] {
       // Keep escape pairs together if a link had to be rendered literally.
       const slashes = /\\+$/.exec(text.slice(offset, end))?.[0].length ?? 0;
       if (slashes % 2) end--;
+      // An opening fence stays with its content. When only the closing fence would be left for the next card,
+      // the block ends on this card instead: reopened with nothing in it, Discord would pair the wrong fences.
+      const block = inside(end);
+      if (block && end <= block.content && block.start > offset) end = block.start;
+      else if (block && end > block.contentEnd) end = block.contentEnd;
     }
+    const block = inside(end);
     const part = text.slice(offset, end);
-    for (const match of part.matchAll(/^```([^\r\n`]*)/gm)) {
-      if (match.index === 0 && offset && text[offset - 1] !== '\n') continue;
-      const language = match[1]?.trim() ?? '';
-      fence = fence !== null ? null : /^[\w#+.-]{0,32}$/.test(language) ? language : 'text';
-    }
-    pages.push(prefix + part + (fence === null ? '' : '\n```'));
-    offset = end;
+    // Each card starts a new line, so text split mid-line must not turn into a heading or subtext there.
+    pages.push(prefix + (open || !offset || text[offset - 1] === '\n' ? part : part.replace(PAGE_START, '$1\\$2'))
+      + (block ? '\n```' : ''));
+    offset = block && end === block.contentEnd ? block.end : end;
   }
   if (offset < text.length) pages.push('This reply reached the Discord display limit. Ask a follow-up for the rest.');
   return pages;
@@ -99,62 +169,61 @@ export function usageText(usage: HallUsage): string {
   return `${shortCount(usage.inputTokens)} in · ${shortCount(usage.outputTokens)} out${price}`;
 }
 
-// Code blocks are shown verbatim, so only the text outside ``` fences is rewritten. Fences are recognised
-// the way answerPages() recognises them: by a line that starts with three backticks.
-function outsideFences(text: string, rewrite: (plain: string) => string): string {
-  const output: string[] = [];
-  let plain: string[] = [];
-  let fenced = false;
-  const flush = () => { if (plain.length) output.push(rewrite(plain.join('\n'))); plain = []; };
-  for (const line of text.split('\n')) {
-    const fence = line.startsWith('```');
-    if (!fenced && !fence) { plain.push(line); continue; }
-    if (!fenced) flush();
-    output.push(line);
-    if (fence) fenced = !fenced;
-  }
-  flush();
-  return output.join('\n');
-}
-
 const escapeHost = (host: string) => host.replace(/[^\w.-]|_/g, '\\$&');
 
 // Discord shows only a masked link's label. When the label does not already name the destination's host,
 // the host is added after the link so a citation cannot pose as a different site. Citations stay clickable.
+// Only plain links stay live. Discord also accepts titles, spaces, escapes and nested brackets; rather than mirror
+// that grammar, every '[' before any other masked link is escaped, so its address shows as a bare URL.
 function showLinkHosts(text: string): string {
-  for (const span of sourceLinks(text).reverse()) {
-    const link = /^\[((?:\\.|[^\]\\])*)\]\(<?(.*?)>?\)$/s.exec(text.slice(span.start, span.end));
-    if (!link) continue;
+  const spans = sourceLinks(text);
+  const links = new Map<number, { end: number; host: string; label: string | undefined }>();
+  for (const span of spans) {
+    const source = text.slice(span.start, span.end);
+    // A ``` inside a live link would hide a fence from Discord but not from codeBlocks().
+    const link = /^\[((?:\\[^\n[]|[^\\[\]\n])*)\]\((?:<([^\s\\<>]+)>|([^\s\\<>]+))\)$/.exec(source);
+    if (!link || source.includes('```')) continue;
     let host: string;
-    try { host = new URL(link[2]!).hostname.replace(/^www\./, ''); } catch { continue; }
+    try { host = new URL(link[2] ?? link[3]!).hostname.replace(/^www\./, ''); } catch { continue; }
     const label = link[1]!.replace(/\\(.)/g, '$1').trim().toLowerCase()
       .replace(/^<?https?:\/\//, '').replace(/^www\./, '').split(/[/?#\s>]/)[0];
-    if (!host || label === host) continue;
-    text = `${text.slice(0, span.end)} (${escapeHost(host)})${text.slice(span.end)}`;
+    links.set(span.start + link[1]!.length + 1, { end: span.end, host, label });
   }
-  return text;
+  let inert = -1;
+  for (const junction of text.matchAll(/\]\(\s*<?https?(?:\\?[:/]){3}/gi)) if (!links.has(junction.index)) inert = junction.index;
+  const urls = spans.filter(span => text[span.start] !== '[');
+  for (const [junction, link] of [...links].reverse()) {
+    if (junction > inert && link.label !== link.host) text = `${text.slice(0, link.end)} (${escapeHost(link.host)})${text.slice(link.end)}`;
+  }
+  // A bare URL keeps its brackets: an escape there would change the address.
+  return inert < 0 ? text : text.slice(0, inert).replace(/(?<!\\)((?:\\\\)*)\[/g, (match, run: string, at: number) =>
+    urls.some(url => url.start <= at + run.length && at + run.length < url.end) ? match : `${run}\\[`) + text.slice(inert);
 }
 
 // Hall follows the member's prompt and web content, so an answer must not be able to pass for the bot itself:
 // no live invites, no headings or subtext (the bot's own footer is subtext), no masked link without its host.
+// A heading becomes bold unless that would wrap a code block or other bold text; a title ending in an odd run
+// of backslashes gets one more, or the last one would escape the closing '*'.
 function neutraliseAnswer(text: string): string {
   return showLinkHosts(text
     .replace(/\b(https?:\/\/)?((?:www\.)?discord(?:app)?)\.(gg|com\/invite)\b/gi,
       (_match, scheme: string | undefined, name: string, path: string) =>
         `${scheme ? scheme.replace(':', ':\u200b') : ''}${name}\u200b.${path}`)
-    .replace(/^([ \t]*(?:>{1,3}[ \t]*)?)-#/gm, '$1\\-#')
-    .replace(/^([ \t]*(?:>{1,3}[ \t]*|[-*+][ \t]+|\d{1,9}[.)][ \t]+)?)#{1,3}[ \t]+(\S.*?)[ \t]*$/gm,
-      (_match, lead: string, title: string) => lead + (title.includes('**') ? title : `**${title}**`)));
+    .replace(SUBTEXT, '$1\\-#')
+    .replace(HEADING, (_match, lead: string, title: string) => lead + (/\*\*|\0/.test(title) ? title
+      : `**${title}${/(?<!\\)(?:\\\\)*\\$/.test(title) ? '\\' : ''}**`)));
 }
 
 export function hallCards(prompt: string, answer: HallReply, emoji: string, ownerId: string, privateReply: boolean) {
   const question = displayText(prompt, MAX_HALL_PROMPT);
-  const reply = outsideFences(answer.reply.trim()
-    .replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu, '')
+  // NUL goes with the direction marks: outsideFences() uses it to stand in for code blocks.
+  const { text, blocks } = outsideFences(inertLongLinks(answer.reply.trim()
+    .replace(/[\0\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu, '')
     .replace(/<(?=@[!&]?\d|#\d|a?:[\w]+:\d|t:-?\d|\/[^:\n]+:\d)/g, '‹')
-    .replace(/(^|\s)@(everyone|here)\b/g, '$1@\u200b$2'), neutraliseAnswer) || 'No displayable text was returned.';
-  const body = reply + (answer.truncated ? '\n\n*Hall reached its reply limit. Ask a follow-up to continue.*' : '');
-  const pages = answerPages(body, PAGE_SIZE - question.length);
+    .replace(/(^|\s)@(everyone|here)\b/g, '$1@\u200b$2')), neutraliseAnswer);
+  const body = (text || 'No displayable text was returned.')
+    + (answer.truncated ? '\n\n*Hall reached its reply limit. Ask a follow-up to continue.*' : '');
+  const pages = answerPages(body, blocks, PAGE_SIZE - question.length);
   // Hall only moderates when its optional classifier is on, so "checked" is not shown as a guarantee.
   const status = ['hallAI', modelLabel(answer.model), answer.usage && usageText(answer.usage),
     answer.webSearch && 'Web search used', answer.contextFresh && 'Fresh context',

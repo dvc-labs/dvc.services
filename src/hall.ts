@@ -144,15 +144,15 @@ export class HallClient implements HallCommands {
   reserve(scope: HallScope, operation: HallOperation): HallSlot {
     if (this.stopped.signal.aborted) throw new HallError('unavailable', { reason: 'aborted' });
     if (this.active.has(scope.userId) || this.active.size >= 2) throw new HallError('busy', { reason: 'local' });
-    if (!(operation === 'chat' ? this.cooldown : this.resetCooldown).take(scope.userId)) {
-      throw new HallError('rate_limited', { reason: 'local' });
-    }
+    const cooldown = operation === 'chat' ? this.cooldown : this.resetCooldown;
+    if (!cooldown.take(scope.userId)) throw new HallError('rate_limited', { reason: 'local' });
     this.active.add(scope.userId);
     let released = false;
     const slot: HallSlot = { scope, operation, release: () => {
       if (released) return;
       released = true;
-      this.reserved.delete(slot);
+      // Still unused, so no request started (the defer failed): the member gets the cooldown back for a retry.
+      if (this.reserved.delete(slot)) cooldown.forget(scope.userId);
       this.active.delete(scope.userId);
     } };
     this.reserved.add(slot);

@@ -197,6 +197,21 @@ test('cooldowns are per member and expire', () => {
   assert.equal(cooldown.take('a'), true);
 });
 
+test('a forgotten cooldown can be taken again at once, and only for that member', () => {
+  let now = 1;
+  const cooldown = new Cooldown(5_000, () => now);
+  assert.equal(cooldown.take('a'), true);
+  assert.equal(cooldown.take('b'), true);
+  cooldown.forget('a');
+  cooldown.forget('unknown');
+  assert.equal(cooldown.take('a'), true);
+  assert.equal(cooldown.take('a'), false);
+  assert.equal(cooldown.take('b'), false);
+  // Expiry still prunes in order after a forget.
+  now += 5_000;
+  assert.equal(cooldown.take('b'), true);
+});
+
 test('panel command requires Manage Server by default', () => {
   const definitions = commands.map(command => command.toJSON());
   assert.equal(definitions.find(command => command.name === 'verification')!.default_member_permissions,

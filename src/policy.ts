@@ -151,4 +151,9 @@ export class Cooldown {
     this.entries.set(key, now + this.durationMs);
     return true;
   }
+
+  // Gives back a cooldown that was taken for something that never happened. Deleting keeps the expiry order.
+  forget(key: string): void {
+    this.entries.delete(key);
+  }
 }

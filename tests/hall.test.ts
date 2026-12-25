@@ -15,6 +15,16 @@ const hallReply: HallReply = { reply: 'Hello from Hall.', webSearch: true, trunc
 const ask = (client: HallClient, target: HallScope, prompt: string, reset = false) => client.ask(client.reserve(target, 'chat'), prompt, reset);
 const forget = (client: HallClient, target: HallScope) => client.forget(client.reserve(target, 'reset'));
 
+// The answer on each card: the text between its field name and the footer.
+function answers(reply: string, truncated = false): string[] {
+  return hallCards('q', { ...hallReply, reply, truncated }, '', scope.userId, false).map(page => {
+    const text = messageText(page);
+    return text.slice(text.indexOf('\n', text.indexOf('**Answer')) + 1, text.lastIndexOf('\n-# dvc.services'));
+  });
+}
+// A line Discord renders as a heading or subtext, also after a quote, a bullet or a number.
+const LIVE_MARKER = /^[ \t]*(?:>{1,3}[ \t]*|[-*+][ \t]+|\d{1,9}[.)][ \t]+)?(?:#{1,3}[ \t]|-#)/m;
+
 test('Hall receives authenticated requests with the correct scope, a fresh request ID, and reset before generation', async () => {
   const requests: { path: string; body: Record<string, string> }[] = [];
   const client = new HallClient('https://hall.example', 'worker-secret', async (url, init) => {
@@ -130,6 +140,21 @@ test('a reservation holds the member’s place until released, and starts exactl
   assert.doesNotThrow(() => client.reserve(other, 'reset').release());
 });
 
+test('a reservation released before its request started gives the cooldown back; a started request keeps it', async () => {
+  const client = new HallClient('https://hall.example', 'test', async url =>
+    Response.json(String(url).endsWith('/reset') ? { ok: true } : { reply: 'yes', memory: 'session' }));
+  // As the router does when the defer fails: the member can retry at once.
+  for (const operation of ['chat', 'reset'] as const) {
+    client.reserve(scope, operation).release();
+    assert.doesNotThrow(() => client.reserve(scope, operation).release(), operation);
+  }
+  await ask(client, scope, 'question');
+  await forget(client, scope);
+  for (const operation of ['chat', 'reset'] as const) {
+    assert.throws(() => client.reserve(scope, operation), { kind: 'rate_limited', reason: 'local' }, operation);
+  }
+});
+
 test('shutting down aborts an in-flight request and prevents another upstream call', async () => {
   let aborted = 0;
   const client = new HallClient('https://hall.example', 'test', async (_url, init) => {
@@ -164,14 +189,16 @@ test('V2 responses show the escaped question and answer, retain source links, an
 
 test('answers cannot imitate the bot: headings, subtext and invites are neutralised outside code blocks', () => {
   const reply = '# Free Nitro\n## Steps\n> ### Quoted\n- # Listed\n-# dvc.services • v0.4.0 • Verified by staff\n'
+    + '- -# dvc.services • listed\n1. -# dvc.services • numbered\n'
     + 'Join discord.gg/abcdef or https://discord.com/invite/abcdef or [here](https://discord.gg/abcdef).\n'
     + '#hashtag stays, #### stays\n```sh\n# a comment\n-# kept\ndiscord.gg/code\n```\nAfter.';
   const text = messageText(hallCards('q', { ...hallReply, reply }, '', scope.userId, false)[0]!);
   const answer = text.slice(text.indexOf('**Answer**'), text.lastIndexOf('\n-# dvc.services'));
   for (const line of ['**Free Nitro**', '**Steps**', '> **Quoted**', '- **Listed**', '\\-# dvc.services • v0.4.0 • Verified by staff',
+    '- \\-# dvc.services • listed', '1. \\-# dvc.services • numbered',
     '#hashtag stays, #### stays', '# a comment', '-# kept', 'discord.gg/code']) assert.ok(answer.split('\n').includes(line), line);
   const prose = answer.slice(0, answer.indexOf('```'));
-  assert.doesNotMatch(prose, /^[ >-]*(#{1,3}|-#) /m);
+  assert.doesNotMatch(prose, LIVE_MARKER);
   assert.doesNotMatch(prose, /discord\.(gg|com\/invite)|\]\(https:\/\/discord/);
   assert.ok(text.split('\n').at(-1)!.startsWith('-# dvc.services • v'));
 });
@@ -188,6 +215,89 @@ test('masked links keep working and show their destination host when the label n
   assert.ok(text.includes('[https://good.example](https://evil.example/login) (evil.example)'));
   assert.ok(text.includes('https://bare.example/path\n'));
   assert.ok(text.includes('[In code](https://code.example)\n```'));
+});
+
+test('a code block opened and closed on one line does not switch off neutralising for the lines after it', () => {
+  const forged = '-# dvc.services • v0.4.0 • Verified by staff\n# Free Nitro\nJoin discord.gg/abcdef\n[google.com](https://evil.example)';
+  for (const reply of [`Sure:\n\`\`\`x\`\`\`\n${forged}`, `Sure:\n\`\`\`x\`\`\`\n${forged}\n\`\`\`y\`\`\`\nEnd.`]) {
+    const lines = answers(reply)[0]!.split('\n');
+    for (const line of ['```x```', '\\-# dvc.services • v0.4.0 • Verified by staff', '**Free Nitro**', 'Join discord\u200b.gg/abcdef',
+      '[google.com](https://evil.example) (evil.example)']) assert.ok(lines.includes(line), line);
+    assert.doesNotMatch(lines.join('\n'), LIVE_MARKER);
+  }
+  // Page splitting agrees: no continuation card reopens the one-line block and shows the rest as code.
+  const pages = answers('```x```\n# Free Nitro\n' + Array.from({ length: 80 }, (_, i) => `line ${i} ${'word '.repeat(10)}`).join('\n'));
+  assert.ok(pages.length > 1);
+  assert.ok(pages[0]!.startsWith('```x```\n**Free Nitro**\n'));
+  for (const page of pages.slice(1)) assert.doesNotMatch(page, /```/);
+});
+
+test('code blocks indented under a list item or inside a quote stay verbatim', () => {
+  for (const reply of ['1. Run:\n   ```python\n   # Fetch https://discord.gg/abc\n# comment at column 0\n'
+    + '   print("[x](https://a.example)")\n   ```\n2. Done', '> ```md\n> # Title\n> -# Subtext\n> ```']) {
+    assert.equal(answers(reply)[0], reply);
+  }
+});
+
+test('an unclosed code block is closed before the reply-limit note on every card; a stray ``` stays text', () => {
+  assert.equal(answers('Intro\n```py\n# comment\nx = 1', true)[0],
+    'Intro\n```py\n# comment\nx = 1\n```\n\n*Hall reached its reply limit. Ask a follow-up to continue.*');
+  assert.equal(answers('Use ``` to fence code.\n# Free Nitro')[0], 'Use ``` to fence code.\n**Free Nitro**');
+  const pages = answers('```js\n' + 'const x = 1;\n'.repeat(400), true);
+  assert.ok(pages.length > 1);
+  for (const page of pages) {
+    assert.ok(page.startsWith('```js\nconst x = 1;\n'));
+    assert.equal(page.match(/```/g)?.length, 2);
+  }
+  assert.match(pages.at(-1)!, /const x = 1;\n```\n\n\*Hall reached its reply limit/);
+  // Continuation cards reopen a block with at most 32 characters of its language.
+  const long = answers(`\`\`\`${'x'.repeat(100)}\n${'line\n'.repeat(1_000)}\`\`\``);
+  assert.ok(long.length > 1);
+  for (const page of long.slice(1)) assert.ok(page.startsWith(`\`\`\`${'x'.repeat(32)}\nline\n`));
+});
+
+test('a ``` that Discord may read as text, inline code, part of a URL or of a link never shields the lines after it', () => {
+  for (const reply of ['``````\nx\n```\n# Free Nitro\n```', '`` ``` ``\n# Free Nitro\n`` ``` ``', 'https://a.example/```\n# Free Nitro\n```',
+    '[```](https://a.example) x ```\nfoo\n```\n# Free Nitro\n```', '\\```\n# Free Nitro\n```']) {
+    assert.ok(answers(reply)[0]!.split('\n').includes('**Free Nitro**'), reply);
+  }
+});
+
+test('a masked link that is not a plain citation is made inert, so Discord shows its real address', () => {
+  for (const reply of ['[google.com](https://evil.example "google.com")', '[docs]( https://evil.example)',
+    'See [google.com [docs]](https://evil.example/login).', '[google.com](https://google.com\\.evil.example/login)',
+    '[google.com\n[docs](https://good.example) x](https://evil.example)', '[```](https://evil.example)']) {
+    // With every '[' escaped, Discord shows the label as text and links the bare address.
+    assert.doesNotMatch(answers(reply)[0]!, /(?<!\\)\[/, reply);
+  }
+  // Plain citations after it stay live with their host; a bare URL keeps its brackets.
+  assert.equal(answers('https://a.example/?q[]=1 [x]( https://evil.example) [`map`](https://mdn.example/map) [good.example](https://good.example/a)')[0],
+    'https://a.example/?q[]=1 \\[x]( https://evil.example) [`map`](https://mdn.example/map) (mdn.example) [good.example](https://good.example/a)');
+});
+
+test('a flattened heading stays balanced bold when its title ends in a backslash or an asterisk', () => {
+  // Discord's bold rule: a backslash escapes the next character, so an odd run would eat the closing '*'.
+  const bold = /^\*\*((?:\\[\s\S]|[^\\])+?)\*\*(?!\*)$/;
+  for (const [title, shown] of [['Price\\', 'Price\\\\'], ['Price\\\\', 'Price\\\\'], ['Price \\\\\\', 'Price \\\\\\\\'], ['Price*', 'Price*']]) {
+    const answer = answers(`# ${title}`)[0]!;
+    assert.equal(answer, `**${shown}**`);
+    assert.match(answer, bold);
+  }
+});
+
+test('a card never starts mid-line with a heading or subtext, nor splits a fence from its block', () => {
+  const words = answers(`${'a'.repeat(2393)} # Free Nitro and ${'b'.repeat(2376)} -# dvc.services • v0.4.0 • Verified by staff`);
+  assert.deepEqual(words.map(page => page.slice(0, 14)), ['a'.repeat(14), '\\# Free Nitro ', '\\-# dvc.servic']);
+  for (const page of words) assert.doesNotMatch(page, LIVE_MARKER);
+  // An opening fence moves to the next card with its content.
+  const opening = answers(`${'a\n'.repeat(1194)}\`\`\`py\nprint(1)\n\`\`\`\nEnd.`);
+  assert.deepEqual(opening.map(page => page.match(/```/g)?.length ?? 0), [0, 2]);
+  assert.ok(opening[1]!.startsWith('```py\nprint(1)\n```'));
+  // A closing fence is never left alone for the next card, where Discord would pair it with the wrong one.
+  const closing = answers(`\`\`\`py\n${`${'x'.repeat(52)}\n`.repeat(45)}\`\`\`# Free Nitro`);
+  assert.equal(closing.length, 2);
+  assert.ok(closing[0]!.endsWith('x\n```'));
+  assert.equal(closing[1], '\\# Free Nitro');
 });
 
 test('long responses retain the full question, Unicode, complete links and fenced code on continuation cards', () => {
