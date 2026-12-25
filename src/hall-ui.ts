@@ -16,9 +16,10 @@ export function parseHallForget(customId: string): { ownerId: string; private: b
 }
 
 // Scan complete Markdown destinations (including balanced URL parentheses) and bare links.
-// Splitting one in the middle can turn a citation into a link to the wrong address.
+// Splitting one in the middle can turn a citation into a link to the wrong address. A label stops at any '[', also
+// an escaped one, so a run of brackets is scanned once; such a link is never a plain citation and is made inert.
 function sourceLinks(text: string): { start: number; end: number }[] {
-  const tokens = /\[(?:\\[^\r\n]|[^\]\\\r\n]){1,200}\]\(<?https?:\/\/|https?:\/\/[^\s<>]+/gi;
+  const tokens = /\[(?:\\[^\r\n[]|[^[\]\\\r\n]){1,200}\]\(<?https?:\/\/|https?:\/\/[^\s<>]+/gi;
   const spans: { start: number; end: number }[] = [];
   for (let match = tokens.exec(text); match; match = tokens.exec(text)) {
     if (!match[0].startsWith('[')) { spans.push({ start: match.index, end: tokens.lastIndex }); continue; }
@@ -27,7 +28,9 @@ function sourceLinks(text: string): { start: number; end: number }[] {
     let angle = /\]\(<https?:\/\/$/i.test(match[0]);
     for (; end < text.length; end++) {
       const character = text[end]!;
-      if (/[\r\n]/.test(character) || (!angle && /\s/.test(character))) break;
+      // Discord's destinations hold no whitespace, even in angle brackets; stopping there also keeps an unclosed
+      // '<' from rescanning the rest of the line for every link after it.
+      if (/\s/.test(character)) break;
       if (character === '\\') end++;
       else if (angle) { if (character === '>') angle = false; }
       else if (character === '(') depth++;
@@ -55,15 +58,30 @@ interface CodeBlock { start: number; content: number; contentEnd: number; end: n
 
 // Discord's code block rule: ``` opens a block that the first later ``` closes once the block holds some text.
 const BLOCK = /```(?:([a-z0-9_+\-.#]+?)\n)?\n*([^\n][\s\S]*?)\n*```/diy;
-// Where a block starts also depends on rules the bot can only approximate: an escape, a link, a URL or inline
-// code can hide a ```. So a block stays verbatim only if three readings agree on it: any ``` can open one; those
-// rules hide their backticks first; only a ``` at the start of a line (after indentation, quote or list markers)
-// opens one. Text the readings disagree on is rewritten like prose, which at worst shows a marker inside code.
+// Where a block starts also depends on rules the bot can only approximate: an escape, a link, a URL, inline code,
+// or a bold, italic, underline, strike, spoiler or link-label span running across the fence can hide a ```. So
+// this fails closed: a block stays verbatim only if every reading finds it, and the rest is rewritten like prose,
+// which at worst shows a marker inside code. Readings: any ``` opens a block; only a ``` after nothing but
+// indentation does (after '>' or a list marker Discord keeps it to that quote line or item); the hiding rules
+// go first, without emphasis, and with emphasis both with and without a word-boundary rule for '_' and '*'.
+const HIDERS = /\\[^\da-z\s]|\[[^[\]\n]*\]\([^()\s]*\)|https?:\/\/[^\s<]+|(?<fence>```)|(?<run>`+)[\s\S]*?[^`]\k<run>(?!`)/.source;
+const SPANS = /\[(?:\[[^[\]]*\]|[^[\]])*\]\(|\*\*(?:\\[\s\S]|[^\\])+?\*\*(?!\*)|__(?:\\[\s\S]|[^\\])+?__(?!_)|~~[\s\S]+?~~|\|\|[\s\S]+?\|\|/.source;
+// Only single '_' and '*' get the word-boundary variant: '__' pairs must still be taken whole, or every '_' of a
+// long 'a__a__…' run would rescan it.
+const emphasis = (edge: string) => [/_(?:__|\\[\s\S]|[^\\_])+?_\b/,
+  /\*(?=\S)(?:\*\*|\\[\s\S]|\s+(?:\\[\s\S]|[^\s*\\]|\*\*)|[^\s*\\])+?\*(?!\*)/].map(span => edge + span.source).join('|');
 const READINGS = [
   /(?<fence>```)/g,
-  /\\[^\da-z\s]|\[[^[\]\n]*\]\([^()\s]*\)|https?:\/\/[^\s<]+|(?<fence>```)|(?<run>`+)[\s\S]*?[^`]\k<run>(?!`)/gi,
-  /^(?:[ \t>]|[-*+][ \t]|\d{1,9}[.)][ \t])*(?<fence>```)/gm,
+  /^[ \t]*(?<fence>```)/gm,
+  new RegExp(HIDERS, 'gi'),
+  new RegExp(`${HIDERS}|${SPANS}|${emphasis('(?<![a-z\\d])')}`, 'gi'),
+  new RegExp(`${HIDERS}|${SPANS}|${emphasis('')}`, 'gi'),
 ];
+// A list item runs until a blank line followed by unindented text, and a line with a new marker splits it. A block
+// inside a list that holds either would be cut apart by Discord, so it is not kept verbatim.
+const LIST_ITEM = /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]/gm;
+const LIST_END = /\n\n+(?![ \t]|[-*+][ \t]|\d{1,9}[.)][ \t])/g;
+const ITEM_BREAK = /\n[ \t]*\n(?![ \t])|\n[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]/;
 
 function codeBlocks(text: string): CodeBlock[] {
   const [all, ...others] = READINGS.map(reading => {
@@ -83,7 +101,16 @@ function codeBlocks(text: string): CodeBlock[] {
     }
     return blocks;
   });
-  return [...all!].filter(([key]) => others.every(blocks => blocks.has(key))).map(([, block]) => block);
+  // Blocks come in text order, so the last item and the last list end before each one are tracked as it goes.
+  const items = [...text.matchAll(LIST_ITEM)].map(match => match.index);
+  const ends = [...text.matchAll(LIST_END)].map(match => match.index + match[0].length);
+  let item = -1, end = -1, nextItem = 0, nextEnd = 0;
+  return [...all!].filter(([key]) => others.every(blocks => blocks.has(key))).map(([, block]) => block).filter(block => {
+    const line = text.lastIndexOf('\n', block.start) + 1;
+    while ((items[nextItem] ?? line) < line) item = items[nextItem++]!;
+    while ((ends[nextEnd] ?? line + 1) <= line) end = ends[nextEnd++]!;
+    return item <= end || !ITEM_BREAK.test(text.slice(block.start, block.end));
+  });
 }
 
 // Code blocks are shown verbatim, so only the text around them is rewritten. The blocks are returned at their
@@ -95,8 +122,8 @@ function outsideFences(text: string, rewrite: (plain: string) => string): { text
   if (blocks.at(-1)?.end === closed.length) text = closed;
   else blocks = codeBlocks(text);
   // Each block is a NUL while the rest is rewritten, so the rules still see where its lines start and end.
-  const parts = rewrite(blocks.reduceRight((rest, block) => rest.slice(0, block.start) + '\0' + rest.slice(block.end), text))
-    .split('\0');
+  const parts = rewrite([0, ...blocks.map(block => block.end)].map((from, index) => text.slice(from, blocks[index]?.start))
+    .join('\0')).split('\0');
   let output = parts[0]!;
   const moved = blocks.map((block, index) => {
     const shift = output.length - block.start;
@@ -107,10 +134,12 @@ function outsideFences(text: string, rewrite: (plain: string) => string): { text
   return { text: output, blocks: moved };
 }
 
-// A heading or subtext marker also counts after a quote, a bullet or a number: Discord renders it there too.
-const LINE_LEAD = String.raw`^([ \t]*(?:>{1,3}[ \t]*|[-*+][ \t]+|\d{1,9}[.)][ \t]+)?)`;
+// A heading or subtext marker also counts after quotes, bullets and numbers, in any mix ('> - # x'): Discord parses
+// a quote's or an item's content again. Each marker takes its own trailing blanks, so the repetition never
+// backtracks, and a title ends on a non-blank so it cannot overlap the trailing blanks (both stay linear).
+const LINE_LEAD = String.raw`^([ \t]*(?:(?:>|[-*+](?=[ \t])|\d{1,9}[.)](?=[ \t]))[ \t]*)*)`;
 const SUBTEXT = new RegExp(`${LINE_LEAD}-#`, 'gm');
-const HEADING = new RegExp(String.raw`${LINE_LEAD}#{1,3}[ \t]+(\S.*?)[ \t]*$`, 'gm');
+const HEADING = new RegExp(String.raw`${LINE_LEAD}#{1,3}[ \t]+(\S(?:.*\S)?)[ \t]*$`, 'gm');
 const PAGE_START = new RegExp(`${LINE_LEAD}(-?#)`);
 
 function answerPages(text: string, blocks: readonly CodeBlock[], firstSize: number): string[] {
@@ -148,12 +177,24 @@ function answerPages(text: string, blocks: readonly CodeBlock[], firstSize: numb
       if (block && end <= block.content && block.start > offset) end = block.start;
       else if (block && end > block.contentEnd) end = block.contentEnd;
     }
-    const block = inside(end);
-    const part = text.slice(offset, end);
-    // Each card starts a new line, so text split mid-line must not turn into a heading or subtext there.
-    pages.push(prefix + (open || !offset || text[offset - 1] === '\n' ? part : part.replace(PAGE_START, '$1\\$2'))
-      + (block ? '\n```' : ''));
-    offset = block && end === block.contentEnd ? block.end : end;
+    // Discord reads each card on its own, so a delimiter whose partner stayed on the previous card (a mid-line
+    // fence, inline code or bold cut in two) can pair with a fence on this one. A kept block that this card's own
+    // reading does not confirm starts the next card instead, where nothing comes before it.
+    for (;;) {
+      const block = inside(end);
+      const part = text.slice(offset, end);
+      // Each card starts a new line, so text split mid-line must not turn into a heading or subtext there.
+      const page = prefix + (open || !offset || text[offset - 1] === '\n' ? part : part.replace(PAGE_START, '$1\\$2'))
+        + (block ? '\n```' : '');
+      const shift = page.length - (block ? 4 : 0) - end;
+      const found = new Set(codeBlocks(page).map(local => `${local.start}:${local.end}`));
+      const lost = blocks.find(kept => kept.start > offset && kept.start < end
+        && !found.has(`${kept.start + shift}:${kept === block ? page.length : kept.end + shift}`));
+      if (lost) { end = lost.start; continue; }
+      pages.push(page);
+      offset = block && end === block.contentEnd ? block.end : end;
+      break;
+    }
   }
   if (offset < text.length) pages.push('This reply reached the Discord display limit. Ask a follow-up for the rest.');
   return pages;
@@ -189,15 +230,23 @@ function showLinkHosts(text: string): string {
       .replace(/^<?https?:\/\//, '').replace(/^www\./, '').split(/[/?#\s>]/)[0];
     links.set(span.start + link[1]!.length + 1, { end: span.end, host, label });
   }
-  let inert = -1;
-  for (const junction of text.matchAll(/\]\(\s*<?https?(?:\\?[:/]){3}/gi)) if (!links.has(junction.index)) inert = junction.index;
-  const urls = spans.filter(span => text[span.start] !== '[');
+  const junctions = [...text.matchAll(/\]\(\s*<?https?(?:\\?[:/]){3}/gi)].map(match => match.index).filter(at => !links.has(at));
+  const inert = junctions.at(-1) ?? -1;
   for (const [junction, link] of [...links].reverse()) {
     if (junction > inert && link.label !== link.host) text = `${text.slice(0, link.end)} (${escapeHost(link.host)})${text.slice(link.end)}`;
   }
-  // A bare URL keeps its brackets: an escape there would change the address.
-  return inert < 0 ? text : text.slice(0, inert).replace(/(?<!\\)((?:\\\\)*)\[/g, (match, run: string, at: number) =>
-    urls.some(url => url.start <= at + run.length && at + run.length < url.end) ? match : `${run}\\[`) + text.slice(inert);
+  // A bare URL keeps its brackets, as an escape would change the address, unless a masked link sits in it: Discord
+  // can end the URL early (at inline code, a spoiler, bold or a closing parenthesis) and show that link live.
+  // Spans, junctions and brackets all come in text order, so one cursor each keeps this linear.
+  let junction = 0, url = 0;
+  const urls = spans.filter(span => {
+    while ((junctions[junction] ?? Infinity) < span.start) junction++;
+    return text[span.start] !== '[' && !((junctions[junction] ?? Infinity) < span.end);
+  });
+  return inert < 0 ? text : text.slice(0, inert).replace(/(?<!\\)((?:\\\\)*)\[/g, (match, run: string, at: number) => {
+    while ((urls[url]?.end ?? Infinity) <= at + run.length) url++;
+    return (urls[url]?.start ?? Infinity) <= at + run.length ? match : `${run}\\[`;
+  }) + text.slice(inert);
 }
 
 // Hall follows the member's prompt and web content, so an answer must not be able to pass for the bot itself:

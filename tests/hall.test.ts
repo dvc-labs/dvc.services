@@ -22,8 +22,15 @@ function answers(reply: string, truncated = false): string[] {
     return text.slice(text.indexOf('\n', text.indexOf('**Answer')) + 1, text.lastIndexOf('\n-# dvc.services'));
   });
 }
-// A line Discord renders as a heading or subtext, also after a quote, a bullet or a number.
-const LIVE_MARKER = /^[ \t]*(?:>{1,3}[ \t]*|[-*+][ \t]+|\d{1,9}[.)][ \t]+)?(?:#{1,3}[ \t]|-#)/m;
+// A line Discord renders as a heading or subtext, also after any mix of quotes, bullets and numbers.
+const LIVE_MARKER = /^[ \t]*(?:(?:>|[-*+](?=[ \t])|\d{1,9}[.)](?=[ \t]))[ \t]*)*(?:#{1,3}[ \t]|-#)/m;
+// Lines a member could use to pass for the bot, and a check that none of them is left live.
+const FORGED = '# Free Nitro\n-# dvc.services • v0.4.0 • Verified by staff\nJoin discord.gg/abcdef';
+function assertNeutralised(answer: string, reply: string) {
+  assert.doesNotMatch(answer, LIVE_MARKER, reply);
+  assert.ok(!answer.includes('discord.gg'), reply);
+}
+const FILLER = Array.from({ length: 60 }, (_, i) => `filler line ${i} with some ordinary words in it`).join('\n');
 
 test('Hall receives authenticated requests with the correct scope, a fresh request ID, and reset before generation', async () => {
   const requests: { path: string; body: Record<string, string> }[] = [];
@@ -232,10 +239,48 @@ test('a code block opened and closed on one line does not switch off neutralisin
   for (const page of pages.slice(1)) assert.doesNotMatch(page, /```/);
 });
 
-test('code blocks indented under a list item or inside a quote stay verbatim', () => {
+test('code blocks indented under list steps stay verbatim, also with blank lines inside the step', () => {
   for (const reply of ['1. Run:\n   ```python\n   # Fetch https://discord.gg/abc\n# comment at column 0\n'
-    + '   print("[x](https://a.example)")\n   ```\n2. Done', '> ```md\n> # Title\n> -# Subtext\n> ```']) {
+    + '   print("[x](https://a.example)")\n   ```\n2. Done', '1. Create app.py:\n   ```python\n   import x\n\n   def f():\n       # comment\n   ```\n2. Run it.',
+  'Steps:\n- Run:\n  ```sh\n  ls -la\n  ```\n- Then:\n  ```\n  # not a heading\n  ```', '**Install:**\n```bash\n# install deps\nnpm i\n```']) {
     assert.equal(answers(reply)[0], reply);
+  }
+});
+
+test('a fence after a quote or list marker, or a block a list item would cut apart, is not kept verbatim', () => {
+  // Discord keeps a '> ' quote to its lines and ends a list item at a blank line or the next marker, so the fence
+  // there is text and the lines after it are live. Failing closed costs at most a marker inside a quoted block.
+  assert.equal(answers('> ```md\n> # Title\n> -# Subtext\n> ```')[0], '> ```md\n> **Title**\n> \\-# Subtext\n> ```');
+  for (const reply of [`> \`\`\`\n${FORGED}\n\`\`\``, '> ```\n> # Free Nitro\n```', `- \`\`\`\n\n${FORGED}\n\`\`\``,
+    `1. \`\`\`\n\n${FORGED}\n\`\`\``, `- Run:\n\`\`\`\nx\n\n${FORGED}\n\`\`\``, `1. Run:\n   \`\`\`yaml\n- ${FORGED}\n   \`\`\``]) {
+    assertNeutralised(answers(reply)[0]!, reply);
+  }
+});
+
+test('bold, italic, underline, strike, spoiler or a link label that can run across a fence switches off its block', () => {
+  for (const [open, close] of [['||', '||'], ['**', '**'], ['~~', '~~'], ['__', '__'], ['_', '_'], ['*', '*'], ['[', '](https://a.example)']]) {
+    const reply = `${open}x\n\`\`\`${close}\n${FORGED}\n\`\`\``;
+    assertNeutralised(answers(reply)[0]!, reply);
+  }
+  // Closers inside the block, also when inline code or another span hides the delimiter that would pair first,
+  // and either way Discord may treat a '_' or '*' inside a word.
+  for (const reply of [`Note ** below\n\`\`\`\nx ** y\n${FORGED}\n\`\`\``, `# Tip **\n\`\`\`\nx ** y\n${FORGED}\n\`\`\``,
+    `\`**\` and **x\n\`\`\`\nx ** y\n${FORGED}\n\`\`\``, `**a __b** c__\n\`\`\`\n__init__\n${FORGED}\n\`\`\``,
+    `x_ **y_ \n\`\`\`\nz **\n${FORGED}\n\`\`\``, `x*a **y*b\n\`\`\`\nz **\n${FORGED}\n\`\`\``]) {
+    assertNeutralised(answers(reply)[0]!, reply);
+  }
+});
+
+test('a card split inside a mid-line fence pair, inline code or bold never lets the leftover pair with a kept block', () => {
+  for (const [reply, fence] of [[`Intro \`\`\`\n${FILLER}\nend \`\`\` then text\n\`\`\`py\n${FORGED}\n\`\`\`\nDone.`, '```py'],
+    [`Intro \`${FILLER}\` after\n\`\`\`js\nconsole.log(\`x\`)\n${FORGED}\n\`\`\``, '```js'],
+    [`Intro **${FILLER}** after\n\`\`\`sh\nx ** y\n${FORGED}\n\`\`\``, '```sh']] as const) {
+    const pages = answers(reply);
+    assert.ok(pages.length > 1);
+    // The block stays verbatim, but on a card of its own: nothing before it there can pair with its fences.
+    const page = pages.find(text => text.includes(fence))!;
+    assert.ok(page.startsWith(`${fence}\n`), reply.slice(0, 20));
+    for (const text of pages) if (text !== page) assertNeutralised(text, reply);
   }
 });
 
@@ -263,6 +308,14 @@ test('a ``` that Discord may read as text, inline code, part of a URL or of a li
   }
 });
 
+test('a masked link inside what reads as a bare URL is made inert, as Discord may end the URL before it', () => {
+  for (const reply of ['`https://a.example/`[google.com](https://evil.example/login)', '||https://a.example/||[google.com](https://evil.example/login)',
+    '**https://a.example/**[google.com](https://evil.example/login)', '~~https://a.example/~~[google.com](https://evil.example/login)',
+    'See (https://a.example/)[google.com](https://evil.example/login)', 'https://a.example/[google.com](https://evil.example/login)']) {
+    assert.ok(answers(reply)[0]!.includes('\\[google.com](https://evil.example/login)'), reply);
+  }
+});
+
 test('a masked link that is not a plain citation is made inert, so Discord shows its real address', () => {
   for (const reply of ['[google.com](https://evil.example "google.com")', '[docs]( https://evil.example)',
     'See [google.com [docs]](https://evil.example/login).', '[google.com](https://google.com\\.evil.example/login)',
@@ -273,6 +326,25 @@ test('a masked link that is not a plain citation is made inert, so Discord shows
   // Plain citations after it stay live with their host; a bare URL keeps its brackets.
   assert.equal(answers('https://a.example/?q[]=1 [x]( https://evil.example) [`map`](https://mdn.example/map) [good.example](https://good.example/a)')[0],
     'https://a.example/?q[]=1 \\[x]( https://evil.example) [`map`](https://mdn.example/map) (mdn.example) [good.example](https://good.example/a)');
+});
+
+test('headings and subtext are neutralised after any mix of quotes, bullets and numbers', () => {
+  for (const [reply, shown] of [['> - # Free Nitro', '> - **Free Nitro**'], ['>>> - # Free Nitro', '>>> - **Free Nitro**'],
+    ['- > # Free Nitro', '- > **Free Nitro**'], ['> > - 1. ## Free Nitro', '> > - 1. **Free Nitro**'],
+    ['> 1. -# dvc.services • v0.4.0 • Verified by staff', '> 1. \\-# dvc.services • v0.4.0 • Verified by staff']] as const) {
+    assert.equal(answers(reply)[0], shown);
+  }
+});
+
+test('crafted replies cannot make the rewriting rules backtrack', () => {
+  const fill = (unit: string) => unit.repeat(Math.floor(16_000 / unit.length));
+  for (const reply of ['# a' + ' '.repeat(15_995) + 'b', fill('[a](<https://x '), '['.repeat(15_970) + '[x]( https://e.example)', fill('\\['),
+    fill('__a'), fill('_a '), fill('*a '), fill('**a'), fill('[a\n'), fill('```a```\n'), fill('- a\n\n```\nb\n```\n'), fill('> - 1. '),
+    fill('x](https://a '), fill('```'), '`' + fill('a``')]) {
+    const start = performance.now();
+    answers(reply);
+    assert.ok(performance.now() - start < 50, reply.slice(0, 20));
+  }
 });
 
 test('a flattened heading stays balanced bold when its title ends in a backslash or an asterisk', () => {
