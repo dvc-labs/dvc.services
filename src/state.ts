@@ -42,6 +42,7 @@ export interface CherryRequestStore {
   pruneRequests(guildId: string, channelId: string, open: ReadonlySet<string>, before: number): number;
   hasMarker(key: string): boolean;
   mark(key: string): void;
+  unmark(key: string): void;
 }
 
 export type CherryStore = CherryApprovalStore & CherryRequestStore;
@@ -140,6 +141,10 @@ export class BotState implements CherryStore {
 
   mark(key: string): void {
     this.db.prepare('INSERT OR IGNORE INTO bot_meta (key) VALUES (?)').run(key);
+  }
+
+  unmark(key: string): void {
+    this.db.prepare('DELETE FROM bot_meta WHERE key = ?').run(key);
   }
 
   get(key: ApprovalKey): SavedCherryApproval | undefined {

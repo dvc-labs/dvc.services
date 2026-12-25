@@ -200,7 +200,8 @@ async function initialise(readyClient: Client<true>): Promise<void> {
   if (halted()) return;
   operational = true;
   readiness.set('starting', false);
-  // In the background: re-indexes open cards and prunes stale rows; the first run enables stored pending checks.
+  // In the background: re-indexes open cards and prunes stale rows. A complete scan enables stored pending checks,
+  // unless the index is suspended (Cherry Creek explains when).
   if (cherry) {
     void cherry.indexOpenRequests(() => operational && !halted())
       .catch(error => logger.write('warn', 'cherry_index_failed', { error: errorSummary(error) }));

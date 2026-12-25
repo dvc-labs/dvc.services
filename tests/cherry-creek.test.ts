@@ -42,7 +42,7 @@ function fixture() {
   const permissions = new PermissionsBitField([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory]);
   const options = {
     failAnnouncement: false, failDecision: false, failReceipt: false, failRole: false, failRoleCheck: false,
-    applicantCanReceiveRole: true, applicantPresent: true, grantWithoutResponse: false,
+    applicantCanReceiveRole: true, applicantPresent: true, grantWithoutResponse: false, sendWithoutResponse: false,
     missingMessageThrows: false, preflightError: undefined as Error | undefined, moderationViewer: undefined as string | undefined,
     async beforeEdit() {}, async beforeAnnounce() {}, async beforeHistory() {}, async beforeSend() {},
   };
@@ -57,6 +57,7 @@ function fixture() {
       };
       modPosts.push(payload); post.components = payload.components;
       history.set(post.id, post);
+      if (options.sendWithoutResponse) throw new Error('Response lost after posting');
       return post;
     },
     messages: {
@@ -141,6 +142,7 @@ function fixture() {
     },
     hasMarker: key => markers.has(key),
     mark: key => { markers.add(key); },
+    unmark: key => { markers.delete(key); },
     get: key => records.get(key.requestId),
     begin: approval => { records.set(approval.requestId, { ...approval, roleConfirmed: false, announcementId: null }); },
     cancelApproval: key => {
@@ -1122,4 +1124,259 @@ test('an unrecorded grant still held by an applicant who lost access gets advice
   await f.service.review(decline.button, f.config.applicationId);
   assert.match(messageText(decline.replies.at(-1)), /Request declined/);
   assert.equal(f.approvals.get(KEY), undefined);
+});
+
+// Tests that hold a read fail instead of hanging when nothing releases it.
+const HELD = { timeout: 10_000 };
+const INDEXED = 'cherry_requests_indexed:' + testConfig().guildId + ':' + MOD;
+const SUSPENDED = 'cherry_requests_suspended:' + testConfig().guildId + ':' + MOD;
+// Lets a scan started in the background by a submission run to its end; the fixture's Discord and store are promise-only.
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+// Holds the history read with this index (0 is the first), so a scan stays in progress until released.
+function holdHistoryRead(f: Fixture, index: number) {
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let reads = 0;
+  f.options.beforeHistory = async () => { if (reads++ === index) await held; };
+  return release;
+}
+
+test('a card whose delivery Discord did not confirm blocks retries from history, also after a restart, until a later scan stores it', async () => {
+  const f = fixture();
+  f.indexed();
+  f.options.sendWithoutResponse = true;
+  const first = await f.submit();
+  assert.match(messageText(first.replies.at(-1)), /Request delivery unconfirmed/);
+  f.options.sendWithoutResponse = false;
+  assert.equal(f.openRequests.size, 0);
+  assert.ok(f.markers.has(SUSPENDED));
+  assert.deepEqual(lines(f, 'cherry_index_suspended').map(line => line.level), ['warn']);
+  await f.audit.flush();
+  assert.deepEqual(f.auditEvents.map(event => event.event), ['cherry_request_failed']);
+  // The applicant is held past the cooldown, until a card Discord saves late would be there.
+  f.advance(61_000);
+  const early = await f.submit();
+  assert.match(messageText(early.replies.at(-1)), /Request delivery unconfirmed/);
+  assert.deepEqual(lines(f, 'cherry_submit_rejected').map(line => line.outcome), ['unconfirmed']);
+  assert.equal(f.historyReads.length, 0);
+  // A restart keeps the suspension, so a retry there reads the history and finds the card.
+  const restarted = await f.submit(f.freshService());
+  assert.match(messageText(restarted.replies.at(-1)), /Request already pending/);
+  assert.equal(f.historyReads.length, 1);
+  // Once settled, the next check starts a background scan after its own read, and that scan lifts the suspension.
+  f.advance(60_000);
+  const settled = await f.submit();
+  assert.match(messageText(settled.replies.at(-1)), /Request already pending/);
+  await settle();
+  assert.equal(f.historyReads.length, 3);
+  assert.deepEqual([...f.openRequests], [[MESSAGE, APPLICANT]]);
+  assert.ok(!f.markers.has(SUSPENDED));
+  // From now on the stored row answers without reading the history.
+  f.advance(61_000);
+  const later = await f.submit();
+  assert.match(messageText(later.replies.at(-1)), /Request already pending/);
+  assert.equal(f.historyReads.length, 3);
+  assert.equal(f.modPosts.length, 1);
+});
+
+test('a card Discord saves after the send timed out is still found: an early scan cannot lift the suspension', async () => {
+  const f = fixture();
+  f.indexed();
+  // Discord gives up on the request, then saves the card after a scan has already read the channel.
+  f.options.beforeSend = async () => { throw Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }); };
+  await f.submit();
+  f.options.beforeSend = async () => {};
+  await f.service.indexOpenRequests();
+  assert.ok(f.markers.has(SUSPENDED));
+  assert.match(String(lines(f, 'cherry_requests_indexed')[0]!.detail), /stays suspended/);
+  f.history.set(MESSAGE, f.message);
+  f.message.components = reviewCard(APPLICANT);
+  f.advance(121_000);
+  const retry = await f.submit();
+  assert.match(messageText(retry.replies.at(-1)), /Request already pending/);
+  assert.equal(f.modPosts.length, 0);
+});
+
+test('a process that stops while a card is being posted starts suspended, and finds a card Discord saved late', async () => {
+  const f = fixture();
+  f.indexed();
+  f.options.beforeSend = () => new Promise<void>(() => {});
+  void f.submit();
+  await settle();
+  assert.ok(f.markers.has(SUSPENDED));
+  // The process stops here; Discord saves the card after the next start-up scan has read the channel.
+  f.options.beforeSend = async () => {};
+  const restarted = f.freshService();
+  await restarted.indexOpenRequests();
+  assert.match(String(lines(f, 'cherry_requests_indexed').at(-1)!.detail), /stays suspended/);
+  f.history.set(MESSAGE, f.message);
+  f.message.components = reviewCard(APPLICANT);
+  const retry = await f.submit(restarted);
+  assert.match(messageText(retry.replies.at(-1)), /Request already pending/);
+  assert.equal(f.modPosts.length, 0);
+});
+
+test('the write-ahead marker is cleared once no card is being posted, and stays while another one is', async () => {
+  const f = fixture();
+  f.indexed();
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let sends = 0;
+  f.options.beforeSend = async () => { if (sends++ === 0) await held; };
+  const first = f.submit();
+  await settle();
+  assert.ok(f.markers.has(SUSPENDED));
+  const other = f.interaction(); other.raw.user.id = OTHER_APPLICANT;
+  await f.service.submit(other.modal);
+  assert.match(messageText(other.replies.at(-1)), /Request sent/);
+  assert.ok(f.markers.has(SUSPENDED));
+  release();
+  assert.match(messageText((await first).replies.at(-1)), /Request sent/);
+  assert.ok(!f.markers.has(SUSPENDED));
+  assert.equal(f.modPosts.length, 2);
+  assert.deepEqual(lines(f, 'cherry_index_suspended'), []);
+});
+
+test('a send that Discord refused outright suspends the index too, and the first scan after it settles lifts it', async () => {
+  const f = fixture();
+  f.indexed();
+  f.options.beforeSend = async () => { throw new Error('private REST details'); };
+  const first = await f.submit();
+  assert.match(messageText(first.replies.at(-1)), /Request delivery unconfirmed/);
+  f.options.beforeSend = async () => {};
+  f.advance(121_000);
+  const retry = await f.submit();
+  assert.match(messageText(retry.replies.at(-1)), /Request sent/);
+  await settle();
+  assert.ok(!f.markers.has(SUSPENDED));
+  assert.deepEqual([...f.openRequests], [[MESSAGE, APPLICANT]]);
+  f.advance(61_000);
+  const reads = f.historyReads.length;
+  const again = await f.submit();
+  assert.match(messageText(again.replies.at(-1)), /Request already pending/);
+  assert.equal(f.historyReads.length, reads);
+  assert.equal(f.modPosts.length, 1);
+  assert.ok(!JSON.stringify(f.log.lines).includes('private REST details'));
+});
+
+test('a posted card whose row was not stored blocks retries, and a scan that cannot store rows is retried later', async () => {
+  const f = fixture();
+  f.indexed();
+  let failing = true;
+  const store: CherryStore = { ...f.approvals, addRequest: request => {
+    if (failing) throw new Error('disk I/O error');
+    f.approvals.addRequest(request);
+  } };
+  const service = f.freshService(store);
+  const first = await f.submit(service);
+  assert.match(messageText(first.replies.at(-1)), /Request sent/);
+  assert.equal(lines(f, 'cherry_index_suspended').length, 1);
+  // The scan the settled retry starts cannot store the row either, which suspends the index again.
+  f.advance(121_000);
+  const retry = await f.submit(service);
+  assert.match(messageText(retry.replies.at(-1)), /Request already pending/);
+  await settle();
+  assert.deepEqual(lines(f, 'cherry_index_failed').map(line => line.level), ['warn']);
+  assert.equal(lines(f, 'cherry_index_suspended').length, 2);
+  failing = false;
+  // Too soon for another scan: this check reads the history and starts none.
+  f.advance(121_000);
+  await f.submit(service);
+  await settle();
+  assert.equal(lines(f, 'cherry_requests_indexed').length, 0);
+  // Five minutes after the last scan, the next check starts one, which stores the row and lifts the suspension.
+  f.advance(180_000);
+  const later = await f.submit(service);
+  assert.match(messageText(later.replies.at(-1)), /Request already pending/);
+  await settle();
+  assert.deepEqual([...f.openRequests], [[MESSAGE, APPLICANT]]);
+  assert.ok(!f.markers.has(SUSPENDED));
+  assert.equal(f.modPosts.length, 1);
+  assert.ok(!JSON.stringify(f.log.lines).includes('disk I/O error'));
+});
+
+test('a scan that was running when a delivery went unconfirmed does not lift the suspension, even if the clock is set back', HELD, async () => {
+  for (const clock of ['forward', 'set back']) {
+    const f = fixture();
+    // Two pages of older staff messages, so the start-up scan is still on its second page when the send fails.
+    for (let i = 0; i < 150; i++) {
+      const id = String(900000000000001000n + BigInt(i));
+      f.history.set(id, { id, author: { id: MODERATOR }, components: [] });
+    }
+    const release = holdHistoryRead(f, 1);
+    const startup = f.service.indexOpenRequests();
+    await settle();
+    assert.equal(f.historyReads.length, 2, clock);
+    if (clock === 'set back') f.advance(-200_000);
+    f.options.sendWithoutResponse = true;
+    const first = await f.submit();
+    assert.match(messageText(first.replies.at(-1)), /Request delivery unconfirmed/, clock);
+    f.options.sendWithoutResponse = false;
+    // Even long after, the scan that read the newest page before the card existed cannot lift it.
+    if (clock === 'forward') f.advance(600_000);
+    release();
+    await startup;
+    assert.ok(!f.markers.has(INDEXED), clock);
+    assert.equal(f.openRequests.size, 0, clock);
+    assert.match(String(lines(f, 'cherry_requests_indexed')[0]!.detail), /stays suspended/, clock);
+    f.advance(600_000);
+    const retry = await f.submit();
+    assert.match(messageText(retry.replies.at(-1)), /Request already pending/, clock);
+    await settle();
+    assert.ok(f.markers.has(INDEXED), clock);
+    assert.deepEqual([...f.openRequests], [[MESSAGE, APPLICANT]], clock);
+  }
+});
+
+test('if the suspension cannot be stored, this process still reads the history; a restart trusts the old index, so its start-up scan must store the card', async () => {
+  const f = fixture();
+  f.indexed();
+  const store: CherryStore = { ...f.approvals, mark: () => { throw new Error('disk I/O error'); } };
+  const service = f.freshService(store);
+  f.options.sendWithoutResponse = true;
+  await f.submit(service);
+  f.options.sendWithoutResponse = false;
+  assert.ok(!f.markers.has(SUSPENDED));
+  assert.match(String(lines(f, 'cherry_index_suspended')[0]!.detail), /could not be stored/);
+  f.advance(121_000);
+  const retry = await f.submit(service);
+  assert.match(messageText(retry.replies.at(-1)), /Request already pending/);
+  // With storage back, a restart trusts the old index at once (the documented gap); its start-up scan stores the card.
+  const restarted = f.freshService();
+  await restarted.indexOpenRequests();
+  const afterRestart = await f.submit(restarted);
+  assert.match(messageText(afterRestart.replies.at(-1)), /Request already pending/);
+  assert.equal(f.modPosts.length, 1);
+  assert.ok(!JSON.stringify(f.log.lines).includes('disk I/O error'));
+});
+
+test('a store that cannot be read at start counts as suspended', async () => {
+  const f = fixture();
+  f.indexed();
+  let broken = true;
+  const store: CherryStore = { ...f.approvals, hasMarker: key => {
+    if (broken) throw new Error('disk I/O error');
+    return f.approvals.hasMarker(key);
+  } };
+  const service = f.freshService(store);
+  broken = false;
+  const r = await f.submit(service);
+  assert.match(messageText(r.replies.at(-1)), /Request sent/);
+  assert.equal(f.historyReads.length, 1);
+});
+
+test('index scans run one at a time, and a call while one runs joins it', HELD, async () => {
+  const f = fixture();
+  const release = holdHistoryRead(f, 0);
+  const runs = [f.service.indexOpenRequests(), f.service.indexOpenRequests(), f.service.indexOpenRequests()];
+  await settle();
+  assert.equal(f.historyReads.length, 1);
+  release();
+  await Promise.all(runs);
+  assert.equal(f.historyReads.length, 1);
+  assert.equal(lines(f, 'cherry_requests_indexed').length, 1);
+  // Once it has ended, the next call starts a scan of its own.
+  await f.service.indexOpenRequests();
+  assert.equal(f.historyReads.length, 2);
 });

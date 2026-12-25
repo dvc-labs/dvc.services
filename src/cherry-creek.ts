@@ -24,9 +24,14 @@ const CHERRY_LINKS = [
 const CHERRY_COLOR = 0xffb7c5;
 const HISTORY_PAGE_SIZE = 100;
 const HISTORY_CHECK_BUDGET_MS = 20_000;
-// The one-off index of cards posted before open requests were stored runs in the background.
+// Each background scan of the moderation channel (at start, and while the index is suspended) has this budget.
 const INDEX_BUDGET_MS = 5 * 60_000;
 const INDEX_MAX_PAGES = 1_000;
+// A suspended index is trusted again only through a scan that starts this long afterwards: longer than the 60-second
+// cooldown and Discord's 100-second edge timeout, so a card Discord saves late is there when the scan reads it.
+const INDEX_SETTLE_MS = 2 * 60_000;
+// While the index is suspended, submissions start a background scan at most this long after the last one ended.
+const INDEX_RETRY_MS = 5 * 60_000;
 
 interface CherryRequest { applicantId: string; username: string }
 // Membership and one role from a single fresh read: 'left' when the user is no longer in the server.
@@ -61,7 +66,7 @@ type Decision = 'accepted' | 'declined';
 type Review = { decision: Decision; moderatorId: string; at: number; approvedBy?: { id: string; at: number }; notification?: string };
 type CherryInteraction = ChatInputCommandInteraction | ModalSubmitInteraction | ButtonInteraction;
 type ReviewSkip = 'already_closed' | 'card_deleted' | 'already_accepted' | 'in_progress' | 'queue_busy';
-type SubmitRejection = 'not_eligible' | 'invalid_username' | 'cooldown' | 'busy';
+type SubmitRejection = 'not_eligible' | 'invalid_username' | 'cooldown' | 'busy' | 'unconfirmed';
 // What a failed pending check had done, for the operator line.
 type PendingCheck = { indexed?: boolean; pages: number };
 
@@ -118,11 +123,28 @@ export class CherryCreek {
   private readonly submissionCooldown: Cooldown;
   private readonly submitting = new Set<string>();
   private readonly reviewing = new Set<string>();
+  // Set when a card may exist that the index does not hold, and lifted by a scan that starts INDEX_SETTLE_MS later and
+  // completes. Until then submissions read the channel history. The generation stops a scan that was already running
+  // from lifting a later suspension, whatever the clock does.
+  private suspendedAt: number | undefined;
+  private indexGeneration = 0;
+  private lastScanAt = -Infinity;
+  private indexing: Promise<void> | undefined;
+  private indexActive: () => boolean = () => true;
+  // Cards being posted now; while any is, the stored suspension marker stays set (see beginSend).
+  private sending = 0;
+  // Applicants whose card Discord did not confirm, held until a late save would have landed.
+  private readonly unconfirmed = new Map<string, number>();
 
   constructor(private readonly config: Config, private readonly mod: TextChannel, private readonly minecraft: TextChannel,
     private readonly audit: AuditLog, private readonly store: CherryStore,
     private readonly minecrafter: MinecrafterGateway, private readonly now = Date.now) {
     this.submissionCooldown = new Cooldown(60_000, now);
+    // A suspension stored by an earlier run, or a send it did not finish, settles from this start; an unreadable store
+    // counts as suspended.
+    let suspended = true;
+    try { suspended = store.hasMarker(this.suspendMarker); } catch { /* fail closed */ }
+    if (suspended) this.suspendedAt = now();
   }
 
   private acceptsChannel(channelId: string | null): boolean {
@@ -147,6 +169,7 @@ export class CherryCreek {
   }
 
   private get indexMarker(): string { return 'cherry_requests_indexed:' + this.config.guildId + ':' + this.mod.id; }
+  private get suspendMarker(): string { return 'cherry_requests_suspended:' + this.config.guildId + ':' + this.mod.id; }
 
   private assertCanReadHistory(): void {
     // Discord can return an empty page for missing Read Message History.
@@ -155,16 +178,37 @@ export class CherryCreek {
     }
   }
 
-  // Scans the moderation channel in the background (at each start) and stores every open card, then prunes rows of
-  // cards that were reviewed, deleted, or posted by an older build in the meantime. The first complete scan enables
-  // stored pending checks; until then submissions read the channel history. isActive stops it once the bot parks.
-  async indexOpenRequests(isActive: () => boolean = () => true): Promise<void> {
+  // Scans the moderation channel in the background and stores every open card, then prunes rows of cards that were
+  // reviewed, deleted, or posted by an older build in the meantime. It runs at each start and, while the index is
+  // suspended, when a submission finds a scan due. The first complete scan enables stored pending checks; until then
+  // submissions read the channel history. isActive stops it once the bot parks. A call while a scan runs joins it.
+  indexOpenRequests(isActive?: () => boolean): Promise<void> {
+    if (isActive) this.indexActive = isActive;
+    if (this.indexing) return this.indexing;
+    const run = async () => {
+      // Cleared one microtask after the scan ends, never before the assignment below. A call in that tick joins the
+      // finished scan, which only delays a retry until the next submission.
+      try { await this.scanOpenRequests(this.indexActive); } finally {
+        this.lastScanAt = this.now();
+        this.indexing = undefined;
+      }
+    };
+    this.indexing = run();
+    return this.indexing;
+  }
+
+  private async scanOpenRequests(isActive: () => boolean): Promise<void> {
     const started = this.now();
+    const generation = this.indexGeneration;
     const { guildId } = this.config;
     const channelId = this.mod.id;
     const open = new Set<string>();
     let before: string | undefined;
     let pages = 0;
+    let storeFailed = false;
+    const write = <T>(change: () => T): T => {
+      try { return change(); } catch (error) { storeFailed = true; throw error; }
+    };
     try {
       for (;;) {
         if (!isActive()) return;
@@ -172,7 +216,8 @@ export class CherryCreek {
         if (pages >= INDEX_MAX_PAGES || this.now() - started >= INDEX_BUDGET_MS) {
           this.audit.record({ event: 'cherry_index_incomplete', title: 'Cherry Creek request index incomplete',
             outcome: 'history_fallback', channelId, discord: false, level: 'warn',
-            detail: `Stopped after ${pages} pages; stored rows were kept and nothing was pruned.` });
+            detail: `Stopped after ${pages} pages; stored rows were kept and nothing was pruned.`
+              + (this.suspendedAt === undefined ? '' : ' The index stays suspended until a scan completes.') });
           return;
         }
         const messages = await this.mod.messages.fetch({ limit: HISTORY_PAGE_SIZE, cache: false, ...(before ? { before } : {}) });
@@ -190,32 +235,92 @@ export class CherryCreek {
           });
           if (!applicantId) continue;
           open.add(message.id);
-          this.store.addRequest({ guildId, channelId, requestId: message.id, applicantId,
-            createdAt: message.createdTimestamp ?? this.now() });
+          const request = { guildId, channelId, requestId: message.id, applicantId, createdAt: message.createdTimestamp ?? this.now() };
+          write(() => this.store.addRequest(request));
         }
         if (messages.size < HISTORY_PAGE_SIZE) break;
         const next = messages.lastKey()!;
         if (before && BigInt(next) >= BigInt(before)) throw new SetupError('Cherry Creek moderation history pagination did not advance.');
         before = next;
       }
-      const pruned = this.store.pruneRequests(guildId, channelId, open, started);
-      this.store.mark(this.indexMarker);
+      const pruned = write(() => this.store.pruneRequests(guildId, channelId, open, started));
+      // Only a scan that started once a suspension had settled, with none since, lifts it.
+      const trusted = this.suspendedAt === undefined
+        || (generation === this.indexGeneration && started >= this.suspendedAt + INDEX_SETTLE_MS);
+      if (trusted) {
+        write(() => this.store.mark(this.indexMarker));
+        this.suspendedAt = undefined;
+        this.releaseSuspendMarker();
+      }
       this.audit.record({ event: 'cherry_requests_indexed', title: 'Cherry Creek open requests indexed', outcome: 'indexed',
         channelId, discord: false, durationMs: Math.max(0, this.now() - started),
-        detail: `${open.size} open request(s) found in ${pages} page(s); ${pruned} stale row(s) removed.` });
+        detail: `${open.size} open request(s) found in ${pages} page(s); ${pruned} stale row(s) removed.`
+          + (trusted ? '' : ' The index stays suspended: this scan started too soon after a card it may have missed.') });
     } catch (error) {
       if (!isActive()) return;
       this.audit.record({ event: 'cherry_index_failed', title: 'Cherry Creek request index failed', outcome: 'history_fallback',
         channelId, discord: false, level: 'warn',
         detail: error instanceof SetupError ? error.message : errorSummary(error) });
+      // Rows this scan could not store may be missing, so the stored index is not trusted either.
+      if (storeFailed) this.suspendIndex('An index scan could not store its rows');
     }
+  }
+
+  // A card may exist that the index does not hold: Discord did not confirm a send, a posted card's row was not stored, or
+  // a scan could not store its rows. Pending checks read the channel history until a scan that starts INDEX_SETTLE_MS
+  // later completes; the stored marker keeps the suspension across a restart.
+  private suspendIndex(cause: string): void {
+    this.indexGeneration++;
+    this.suspendedAt = this.now();
+    let detail = `${cause}. Pending checks read the moderation channel history until a scan that starts at least`
+      + ` ${INDEX_SETTLE_MS / 60_000} minutes from now completes. A submission starts one once it is due: from then on, and`
+      + ` ${INDEX_RETRY_MS / 60_000} minutes after the last scan ended.`;
+    try { this.store.mark(this.suspendMarker); }
+    catch (error) {
+      detail += ` The suspension could not be stored (${errorSummary(error)}), so after a restart the old index is trusted`
+        + ' until the start-up scan stores the missing card.';
+    }
+    this.audit.record({ event: 'cherry_index_suspended', title: 'Cherry Creek request index suspended', outcome: 'history_fallback',
+      channelId: this.mod.id, discord: false, level: 'warn', detail });
+  }
+
+  // Write-ahead: the stored suspension marker is set while a card is being posted, so a process that stops mid-send
+  // starts suspended. It is cleared once no card is being posted and the index is not suspended. A failed write leaves
+  // only the send's own outcome to suspend this process; a marker that cannot be cleared only makes the next start settle.
+  private beginSend(): void {
+    this.sending++;
+    try { this.store.mark(this.suspendMarker); } catch { /* see above */ }
+  }
+
+  private endSend(): void {
+    this.sending--;
+    this.releaseSuspendMarker();
+  }
+
+  private releaseSuspendMarker(): void {
+    if (this.sending > 0 || this.suspendedAt !== undefined) return;
+    try { this.store.unmark(this.suspendMarker); } catch { /* see beginSend */ }
+  }
+
+  // While the index is suspended, a submission starts a background scan once the suspension has settled, and at most
+  // INDEX_RETRY_MS after the last scan ended, so a failed or early scan is retried without a restart.
+  private resumeIndex(): void {
+    const now = this.now();
+    if (this.suspendedAt === undefined || this.indexing || !this.indexActive()
+      || now < this.suspendedAt + INDEX_SETTLE_MS || now < this.lastScanAt + INDEX_RETRY_MS) return;
+    void this.indexOpenRequests().catch(error => this.audit.record({ event: 'cherry_index_failed',
+      title: 'Cherry Creek request index failed', outcome: 'history_fallback', channelId: this.mod.id, discord: false, level: 'warn',
+      detail: errorSummary(error) }));
   }
 
   private async hasPendingRequest(applicantId: string, progress: PendingCheck): Promise<boolean> {
     // Fetching a card needs Read Message History too, and a missing permission must block rather than pass.
     this.assertCanReadHistory();
-    progress.indexed = this.store.hasMarker(this.indexMarker);
-    if (!progress.indexed) return this.scanForPendingRequest(applicantId, progress);
+    progress.indexed = this.suspendedAt === undefined && this.store.hasMarker(this.indexMarker);
+    if (!progress.indexed) {
+      // After this submission's own read, so the two do not compete for the channel's request queue.
+      try { return await this.scanForPendingRequest(applicantId, progress); } finally { this.resumeIndex(); }
+    }
     const { guildId } = this.config;
     for (const requestId of this.store.openRequests(guildId, this.mod.id, applicantId)) {
       let message;
@@ -232,7 +337,7 @@ export class CherryCreek {
     return false;
   }
 
-  // Fallback until the open-request index exists: reads the moderation channel from newest to oldest.
+  // Used until the first complete index scan and while the index is suspended: reads the channel from newest to oldest.
   private async scanForPendingRequest(applicantId: string, progress: PendingCheck): Promise<boolean> {
     const deadline = this.now() + HISTORY_CHECK_BUDGET_MS;
     const assertCanCheck = () => {
@@ -268,6 +373,15 @@ export class CherryCreek {
       await this.reply(interaction, 'Check your Java username', 'Use 3–16 letters, numbers, or underscores. Run /cherrycreek to try again.');
       return;
     }
+    // A retry before a late save would have landed could read the history before the first card is there.
+    const heldUntil = this.unconfirmed.get(applicantId);
+    if (heldUntil !== undefined && this.now() < heldUntil) {
+      this.rejectSubmission(applicantId, 'unconfirmed');
+      await this.reply(interaction, 'Request delivery unconfirmed',
+        'The bot couldn’t confirm your last request yet. Please ask a moderator to check before submitting again.');
+      return;
+    }
+    this.unconfirmed.delete(applicantId);
     // In this order, so a busy queue never spends the member's cooldown.
     const rejection = this.submitting.has(applicantId) ? 'cooldown' : this.submitting.size >= 5 ? 'busy'
       : this.submissionCooldown.take(applicantId) ? undefined : 'cooldown';
@@ -306,26 +420,37 @@ export class CherryCreek {
         await this.reply(interaction, 'Request not sent', 'Cherry Creek requests are paused while staff fix a setting. Please try again later.');
         return;
       }
-      let messageId: string;
+      let messageId: string | undefined;
+      this.beginSend();
       try {
-        const message = await this.mod.send({ ...requestCard({ applicantId, username }), nonce: 'ccr' + interaction.id, enforceNonce: true });
-        messageId = message.id;
-      } catch (error) {
-        this.audit.record({ event: 'cherry_request_failed', title: 'Cherry Creek request could not be posted',
-          outcome: 'delivery_unconfirmed', userId: applicantId, channelId: this.mod.id, detail: errorSummary(error), priority: 'critical' });
+        try {
+          const message = await this.mod.send({ ...requestCard({ applicantId, username }), nonce: 'ccr' + interaction.id, enforceNonce: true });
+          messageId = message.id;
+        } catch (error) {
+          this.audit.record({ event: 'cherry_request_failed', title: 'Cherry Creek request could not be posted',
+            outcome: 'delivery_unconfirmed', userId: applicantId, channelId: this.mod.id, detail: errorSummary(error), priority: 'critical' });
+          // Discord may have posted the card even so, possibly later; a retry must find it.
+          this.unconfirmed.set(applicantId, this.now() + INDEX_SETTLE_MS);
+          this.suspendIndex('Discord did not confirm that a request card was posted');
+        }
+        if (messageId) {
+          try {
+            this.store.addRequest({ guildId: this.config.guildId, channelId: this.mod.id, requestId: messageId, applicantId,
+              createdAt: this.now() });
+          }
+          catch (error) {
+            // The card is posted without a row, so the index cannot find it until a new scan stores it.
+            this.audit.record({ event: 'cherry_request_record_failed', title: 'Cherry Creek open request not stored',
+              outcome: 'storage_unconfirmed', userId: applicantId, channelId: this.mod.id, discord: false, level: 'warn',
+              detail: errorSummary(error) });
+            this.suspendIndex('A posted request card could not be stored');
+          }
+        }
+      } finally { this.endSend(); }
+      if (!messageId) {
         await this.reply(interaction, 'Request delivery unconfirmed',
           'The bot couldn’t confirm delivery. Please ask a moderator to check before submitting again.');
         return;
-      }
-      try {
-        this.store.addRequest({ guildId: this.config.guildId, channelId: this.mod.id, requestId: messageId, applicantId,
-          createdAt: this.now() });
-      }
-      catch (error) {
-        // The card is posted; the duplicate check misses it until it is reviewed or the next start re-indexes.
-        this.audit.record({ event: 'cherry_request_record_failed', title: 'Cherry Creek open request not stored',
-          outcome: 'storage_unconfirmed', userId: applicantId, channelId: this.mod.id, discord: false, level: 'warn',
-          detail: errorSummary(error) });
       }
       this.audit.record({ event: 'cherry_request_submitted', title: 'Cherry Creek request submitted', outcome: 'pending',
         userId: applicantId, channelId: this.mod.id, priority: 'important', fields: [this.requestLink(messageId)] });

@@ -68,6 +68,24 @@ test('a new database is created private, at the current schema version, and reop
   } finally { again.close(); }
 });
 
+test('a marker can be removed, removing a missing one is a no-op, and the removal persists across a reopen', t => {
+  const dir = dataDir(t);
+  const first = new BotState(dir);
+  try {
+    first.mark('marker');
+    first.mark('kept');
+    first.unmark('marker');
+    first.unmark('missing');
+    assert.equal(first.hasMarker('marker'), false);
+    assert.equal(first.stats().markers, 1);
+  } finally { first.close(); }
+  const reopened = new BotState(dir);
+  try {
+    assert.equal(reopened.hasMarker('marker'), false);
+    assert.equal(reopened.hasMarker('kept'), true);
+  } finally { reopened.close(); }
+});
+
 test('a v0.3.0 database upgrades in place: approvals kept, open-request table added without usernames', t => {
   const dir = dataDir(t);
   seed(dir, V030_SCHEMA + `INSERT INTO cherry_approvals (guild_id, request_id, applicant_id, moderator_id, role_id, approved_at)
