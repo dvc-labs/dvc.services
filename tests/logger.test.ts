@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AuditLog, auditLevel, type AuditEvent } from '../src/audit.js';
+import { Logger, startTimer } from '../src/logger.js';
 import { captureLogger } from './helpers.js';
 
 test('each line is one JSON object whose timestamp, level and event cannot be replaced by fields', () => {
@@ -89,4 +90,53 @@ test('a detached audit log keeps console copies and stops Discord delivery, queu
   await audit.flush();
   assert.deepEqual(delivered, ['first']);
   assert.deepEqual(lines.map(line => line.event), ['first', 'second', 'third']);
+});
+
+test('a child logger adds its bound fields to every line, and a call field with a value wins', () => {
+  const { logger, lines } = captureLogger('debug');
+  const child = logger.child({ interactionId: 'i-1', route: 'verify', userId: 'u-1' });
+  child.write('warn', 'interaction_reply_failed', { error: 'DiscordAPIError code=10062', route: 'member_page', userId: undefined });
+  child.child({ messageId: 'm-1', event: 'forged' }).write('debug', 'nested');
+  assert.deepEqual(lines.map(({ timestamp: _t, ...line }) => line), [
+    { level: 'warn', event: 'interaction_reply_failed', interactionId: 'i-1', route: 'member_page', userId: 'u-1',
+      error: 'DiscordAPIError code=10062' },
+    { level: 'debug', event: 'nested', interactionId: 'i-1', route: 'verify', userId: 'u-1', messageId: 'm-1', field_event: 'forged' },
+  ]);
+  assert.equal(child.enabled('debug'), true);
+});
+
+test('child lines go through the parent’s write, so a replaced write still sees them', () => {
+  const logger = new Logger('error', '');
+  const seen: unknown[] = [];
+  logger.write = (...args) => { seen.push(args); };
+  logger.child({ interactionId: 'i-1' }).write('info', 'example', { outcome: 'ok' });
+  assert.deepEqual(seen, [['info', 'example', { interactionId: 'i-1', outcome: 'ok' }]]);
+});
+
+test('the pretty format is one readable line with the same redaction, and JSON stays the default', () => {
+  const secret = 'discord-token-value';
+  const pretty: string[] = [];
+  const logger = new Logger('info', [secret], { format: 'pretty', sink: (_level, line) => pretty.push(line) });
+  logger.write('warn', 'interaction_failed', { route: 'verify', durationMs: 12, ok: false, skipped: undefined, level: 'forged',
+    error: `DiscordAPIError code=10062 ${secret}`, detail: 'two\nlines \u2028 "quoted"', empty: '' });
+  assert.equal(pretty.length, 1);
+  assert.match(pretty[0]!, /^\d{2}:\d{2}:\d{2}\.\d{3} WARN  interaction_failed route=verify durationMs=12 ok=false field_level=forged /);
+  assert.ok(pretty[0]!.includes('error="DiscordAPIError code=10062 [REDACTED]"'));
+  assert.ok(pretty[0]!.includes('detail="two\\nlines \\u2028 \\"quoted\\""'));
+  assert.ok(pretty[0]!.endsWith(' empty=""'));
+  assert.ok(!/[\n\u2028]/.test(pretty[0]!) && !pretty[0]!.includes(secret) && !pretty[0]!.includes('skipped'));
+  // A bare sink as the third argument still works, and writes JSON.
+  const json: string[] = [];
+  new Logger('info', [], (_level, line) => json.push(line)).write('info', 'example', { route: 'verify' });
+  assert.deepEqual(Object.keys(JSON.parse(json[0]!)), ['timestamp', 'level', 'event', 'route']);
+});
+
+test('a timer reports whole elapsed milliseconds', () => {
+  let now = 10.4;
+  const elapsed = startTimer(() => now);
+  now = 250.9;
+  assert.equal(elapsed(), 241);
+  now = 0;
+  assert.equal(elapsed(), 0);
+  assert.equal(typeof startTimer()(), 'number');
 });
