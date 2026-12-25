@@ -282,8 +282,16 @@ observeGateway(client, {
   logger, messageLogContent: config.messageLogContent, guildId: config.guildId,
   quiet: () => stopping || blocker.reason !== undefined,
   unrecoverable: (reason, detail) => park(reason, detail),
-  guildAvailable: available => readiness.set('guild_unavailable', !available),
-  gap: downtimeMs => { if (!halted()) audit.record(loggingGapEvent(downtimeMs)); },
+  // Discord replaces the voice-state cache after an outage or a re-identify without voice events, so running
+  // voice sessions can no longer be timed.
+  guildAvailable: available => {
+    readiness.set('guild_unavailable', !available);
+    if (available) activity.resetVoiceSessions();
+  },
+  gap: downtimeMs => {
+    activity.resetVoiceSessions();
+    if (!halted()) audit.record(loggingGapEvent(downtimeMs));
+  },
 });
 health.on('listening', () => logger.write('info', 'health_listening', { host: config.healthHost, port: config.port }));
 health.on('error', error => {
