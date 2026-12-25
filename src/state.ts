@@ -46,6 +46,58 @@ export interface CherryRequestStore {
 
 export type CherryStore = CherryApprovalStore & CherryRequestStore;
 
+// Each entry moves the schema from version i to i + 1 and runs in the same transaction as the version bump.
+// Released entries never change; a schema change appends one. Version 1 uses IF NOT EXISTS because databases
+// from before versioning (user_version 0) already hold some of it: v0.3.0 lacks only cherry_requests.
+const MIGRATIONS: readonly string[] = [
+  'CREATE TABLE IF NOT EXISTS bot_meta (key TEXT PRIMARY KEY) STRICT;' +
+  'CREATE TABLE IF NOT EXISTS cherry_approvals (' +
+  'guild_id TEXT NOT NULL, request_id TEXT NOT NULL, applicant_id TEXT NOT NULL, ' +
+  'moderator_id TEXT NOT NULL, role_id TEXT NOT NULL, approved_at INTEGER NOT NULL, ' +
+  'role_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (role_confirmed IN (0, 1)), announcement_id TEXT, ' +
+  'PRIMARY KEY (guild_id, request_id)) STRICT;' +
+  // Discord IDs only: no Java usernames, matching the approvals table.
+  'CREATE TABLE IF NOT EXISTS cherry_requests (' +
+  'guild_id TEXT NOT NULL, request_id TEXT NOT NULL, channel_id TEXT NOT NULL, applicant_id TEXT NOT NULL, ' +
+  'created_at INTEGER NOT NULL, PRIMARY KEY (guild_id, request_id)) STRICT;' +
+  'CREATE INDEX IF NOT EXISTS cherry_requests_by_applicant ON cherry_requests (guild_id, channel_id, applicant_id);',
+];
+export const SCHEMA_VERSION = MIGRATIONS.length;
+
+// Counts and settings only, for operator logs; never row contents or the database path.
+export interface StorageStats {
+  schemaVersion: number;
+  journalMode: string;
+  approvals: number;
+  // Approvals without a recorded announcement: unfinished, or a notice staff may still need to reconcile.
+  unannouncedApprovals: number;
+  openRequests: number;
+  markers: number;
+}
+
+function schemaVersion(db: DatabaseSync): number {
+  return Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
+}
+
+function migrate(db: DatabaseSync): void {
+  // IMMEDIATE takes the write lock before reading the version, so two processes cannot both apply a step.
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const version = schemaVersion(db);
+    if (version > SCHEMA_VERSION) {
+      throw new SetupError(`The bot database uses schema ${version}, but this build supports up to ${SCHEMA_VERSION}. `
+        + 'Run a newer dvc.services release or restore a matching DATA_DIR backup.');
+    }
+    for (const step of MIGRATIONS.slice(version)) db.exec(step);
+    if (version < SCHEMA_VERSION) db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    db.exec('COMMIT');
+  } catch (error) {
+    // SQLite already rolls back after some errors (a full disk, for one); a second ROLLBACK would hide the cause.
+    if (db.isTransaction) db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 // Keep state on the volume, separate from code and from Hall conversation storage.
 export class BotState implements CherryStore {
   private readonly db: DatabaseSync;
@@ -61,24 +113,25 @@ export class BotState implements CherryStore {
       db = new DatabaseSync(path);
       chmodSync(path, 0o600);
       db.exec('PRAGMA busy_timeout = 1000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
-      db.exec(
-        'CREATE TABLE IF NOT EXISTS bot_meta (key TEXT PRIMARY KEY) STRICT;' +
-        'CREATE TABLE IF NOT EXISTS cherry_approvals (' +
-        'guild_id TEXT NOT NULL, request_id TEXT NOT NULL, applicant_id TEXT NOT NULL, ' +
-        'moderator_id TEXT NOT NULL, role_id TEXT NOT NULL, approved_at INTEGER NOT NULL, ' +
-        'role_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (role_confirmed IN (0, 1)), announcement_id TEXT, ' +
-        'PRIMARY KEY (guild_id, request_id)) STRICT;' +
-        // Discord IDs only: no Java usernames, matching the approvals table.
-        'CREATE TABLE IF NOT EXISTS cherry_requests (' +
-        'guild_id TEXT NOT NULL, request_id TEXT NOT NULL, channel_id TEXT NOT NULL, applicant_id TEXT NOT NULL, ' +
-        'created_at INTEGER NOT NULL, PRIMARY KEY (guild_id, request_id)) STRICT;' +
-        'CREATE INDEX IF NOT EXISTS cherry_requests_by_applicant ON cherry_requests (guild_id, channel_id, applicant_id);'
-      );
+      migrate(db);
     } catch (error) {
       try { db?.close(); } catch { /* Keep the setup error useful. */ }
+      if (error instanceof SetupError) throw error;
       throw new SetupError('Could not open the bot database. Check that DATA_DIR is a writable persistent directory.', { cause: error });
     }
     this.db = db;
+  }
+
+  stats(): StorageStats {
+    const count = (sql: string) => Number(this.db.prepare(sql).get()?.n ?? 0);
+    return {
+      schemaVersion: schemaVersion(this.db),
+      journalMode: String(this.db.prepare('PRAGMA journal_mode').get()?.journal_mode),
+      approvals: count('SELECT COUNT(*) AS n FROM cherry_approvals'),
+      unannouncedApprovals: count('SELECT COUNT(*) AS n FROM cherry_approvals WHERE announcement_id IS NULL'),
+      openRequests: count('SELECT COUNT(*) AS n FROM cherry_requests'),
+      markers: count('SELECT COUNT(*) AS n FROM bot_meta'),
+    };
   }
 
   hasMarker(key: string): boolean {
@@ -148,6 +201,14 @@ export class BotState implements CherryStore {
 
   closeRequest(key: ApprovalKey): void {
     this.db.prepare('DELETE FROM cherry_requests WHERE guild_id = ? AND request_id = ?').run(key.guildId, key.requestId);
+  }
+
+  // For retention: once its announcement is recorded, a row guards nothing, because its card lost the buttons
+  // before the announcement was sent. Rows without one stay: unfinished approvals and notices staff may reconcile.
+  purgeCompletedApprovals(approvedBefore: number): number {
+    const { changes } = this.db.prepare('DELETE FROM cherry_approvals WHERE announcement_id IS NOT NULL AND approved_at < ?')
+      .run(approvedBefore);
+    return Number(changes);
   }
 
   close(): void { this.db.close(); }
