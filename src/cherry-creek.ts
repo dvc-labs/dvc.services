@@ -440,11 +440,16 @@ export class CherryCreek {
                 this.audit.record({ event: 'cherry_applicant_ineligible', title: 'Cherry Creek applicant not eligible',
                   outcome: 'applicant_' + error.reason, actorId, targetUserId: action.applicantId, roleId: next.roleId,
                   channelId: this.mod.id, priority: 'important', fields: [this.requestLink(messageId)] });
-                // The card stays open; Decline can close it while a fresh read shows the role is not held.
+                // The card stays open; Decline can close it while a fresh read shows the role is not held. An unrecorded
+                // grant can still be held (a lost grant response), and then Decline refuses: say so instead.
+                const stillHeld = error.reason !== 'left' && !existing?.roleConfirmed
+                  && await this.minecrafter.roleStatus(action.applicantId, next.roleId).then(status => status === 'held', () => false);
                 await this.reply(interaction, 'Applicant could not be approved',
                   (existing?.roleConfirmed ? 'Minecrafter was granted earlier but is no longer held; it was not granted again and nothing was announced. ' : '')
                   + (error.reason === 'left' ? 'The applicant left dvc.labs.' : 'The applicant no longer has access to dvc.labs.')
-                  + ' Use Decline to close the request, or Accept again once they have access.');
+                  + (stillHeld
+                    ? ' They still hold Minecrafter, so Decline is refused: ask the server owner to remove that role and the Paper whitelist entry, then use Decline.'
+                    : ' Use Decline to close the request, or Accept again once they have access.'));
                 return;
               }
               this.logRoleFailure(interaction, next, 'preflight_failed', error);

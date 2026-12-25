@@ -19,8 +19,9 @@ ENV NODE_ENV=production \
     DATA_DIR=/data
 WORKDIR /app
 # The bot never runs npm, so the runtime image ships without it. The app files below stay owned by root:
-# the node user can read its code but not rewrite it, even where the root filesystem is writable. Only /data
-# belongs to node. --chmod keeps the host files readable when the checkout was made with a strict umask.
+# the node user can read its code but not rewrite it, even where the root filesystem is writable. Of the paths
+# set up here, only /data belongs to node. --chmod (BuildKit) keeps the host files readable when the checkout was
+# made with a strict umask.
 RUN rm -rf /usr/local/lib/node_modules /usr/local/bin/npm /usr/local/bin/npx \
     && install -d -m 0700 -o node -g node /data
 COPY --chmod=0644 package.json package-lock.json LICENSE ./

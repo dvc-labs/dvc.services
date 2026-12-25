@@ -43,6 +43,8 @@ npm audit --omit=dev --audit-level=high
 docker build -t dvc-services:test .
 ```
 
+Building the image needs BuildKit (Docker Engine 23+ or Compose v2; on older engines set `DOCKER_BUILDKIT=1`), because the runtime stage uses `COPY --chmod`.
+
 The test suite uses mocks and a local HTTP server; it requires no Discord token. `npm run test:coverage` runs the same tests and fails when line, branch, or function coverage of `src/` drops below the floor in `package.json`. Raise the floor when coverage improves; never lower it to make a change pass. Besides the bot itself, the tests check the repository: the workflows, Dependabot, the Dockerfile, `compose.yaml`, `.env.example` against the variables `src/config.ts` reads, `.gitignore` and `.dockerignore`, and the version in `package.json`, `package-lock.json`, the README badge, and SECURITY.md. They also reject focused or skipped tests (`.only`, `.skip`, `.todo`, or those options), and any `process.env` read outside `src/config.ts` and `src/healthcheck.ts`. When one of these fails, fix the file it names rather than the test, unless the rule itself should change. Add meaningful tests for changes to authorization, role assignment, repeated-click handling, panel recovery, configuration, or log/error behavior. Tests should check outcomes and failure boundaries rather than repeat implementation details.
 
 For Discord-facing changes, manually test in the separate server:

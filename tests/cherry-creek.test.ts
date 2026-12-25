@@ -1102,3 +1102,24 @@ test('a failed pending check reports which check ran and how far it got', async 
   const stored = indexed.log.find('cherry_pending_check_failed');
   assert.deepEqual([stored?.indexed, stored?.pagesScanned, stored?.detail], [true, 0, 'Error code=50001']);
 });
+
+test('an unrecorded grant still held by an applicant who lost access gets advice that works', async () => {
+  const f = fixture(); await f.submit();
+  f.options.grantWithoutResponse = true;
+  await f.service.review(f.reviewer().button, f.config.applicationId);
+  assert.deepEqual(f.roleWrites, [APPLICANT]);
+  assert.equal(f.approvals.get(KEY)?.roleConfirmed, false);
+  f.options.grantWithoutResponse = false;
+  f.options.applicantCanReceiveRole = false;
+  const accept = f.reviewer();
+  await f.service.review(accept.button, f.config.applicationId);
+  assert.match(messageText(accept.replies.at(-1)),
+    /They still hold Minecrafter, so Decline is refused: ask the server owner to remove that role and the Paper whitelist entry, then use Decline\./);
+  assert.deepEqual(f.announcements, []);
+  // Following the advice closes the request.
+  f.roleWrites.length = 0;
+  const decline = f.reviewer(); decline.raw.customId = BUTTON.replace('accepted', 'declined');
+  await f.service.review(decline.button, f.config.applicationId);
+  assert.match(messageText(decline.replies.at(-1)), /Request declined/);
+  assert.equal(f.approvals.get(KEY), undefined);
+});

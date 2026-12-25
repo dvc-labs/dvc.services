@@ -1,6 +1,7 @@
 version: 2
 # Every ecosystem waits a week before proposing a new release, so a compromised version is usually pulled before it
-# arrives here. Security updates skip the wait.
+# arrives here. npm security updates skip the wait; Docker images get no security updates, so bump the base digest
+# by hand when the Trivy scan fails (see CONTRIBUTING.md).
 updates:
   - package-ecosystem: npm
     directory: /
