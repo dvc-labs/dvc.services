@@ -120,7 +120,8 @@ test('verification never awards an integration, everyone, or staff role', () => 
 });
 
 test('self-service Bulletin roles get the same safety checks and name themselves in the error', () => {
-  // Since v0.4.0 a self-assigned role may not carry Mention Everyone, so this baseline uses an ordinary permission.
+  // Mention Everyone only warns (memberRoleWarning); this baseline uses an ordinary permission so the checks of
+  // assertSafeMemberRole itself are isolated.
   const role = { id: 'bulletin', managed: false, permissions: new PermissionsBitField(PermissionFlagsBits.EmbedLinks) };
   assert.doesNotThrow(() => assertSafeMemberRole(role, 'guild', 'Bulletin'));
   assert.throws(() => assertSafeMemberRole({ ...role, id: 'guild' }, 'guild', 'Bulletin'), { message: /^The Bulletin role must be a normal member role/ });

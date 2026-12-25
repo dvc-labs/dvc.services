@@ -231,6 +231,7 @@ test('the container job checks the image, validates compose.yaml, and fails on a
   assert.match(script, /scan --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed\n/);
   assert.ok(!script.includes('--ignorefile'));
   assert.match(script, /find dvc-services:ci \/app -writable/);
+  assert.match(script, /find dvc-services:ci \/app ! -readable/);
   assert.match(script, /! command -v npm && ! command -v npx/);
 });
 
@@ -369,6 +370,10 @@ test('the image copies named paths only, and its runtime files stay owned by roo
   }
   // Without --chown, node can read the code it runs but not rewrite it. Only /data belongs to node.
   for (const copy of argumentsOf(finalStage(), 'COPY')) assert.ok(!copy.includes('--chown'), copy);
+  // Files from the build context keep the host's mode, so a strict umask would make them unreadable for node.
+  for (const copy of argumentsOf(finalStage(), 'COPY').filter(copy => !copy.startsWith('--from='))) {
+    assert.match(copy, /^--chmod=0644 /, copy);
+  }
   const runs = argumentsOf(finalStage(), 'RUN').join('\n');
   assert.match(runs, /install -d -m 0700 -o node -g node \/data/);
   assert.ok(!/chown|chmod/.test(runs));

@@ -86,6 +86,7 @@ jobs:
           # Only the runtime files, owned by root so the bot cannot rewrite its own code, and no package manager.
           test "$(docker run --rm --entrypoint ls dvc-services:ci -A /app | tr '\n' ' ')" = "LICENSE dist node_modules package-lock.json package.json "
           test -z "$(docker run --rm --entrypoint find dvc-services:ci /app -writable)"
+          test -z "$(docker run --rm --entrypoint find dvc-services:ci /app ! -readable)"
           docker run --rm --entrypoint sh dvc-services:ci -c '! command -v npm && ! command -v npx && test ! -e /usr/local/lib/node_modules'
           # Settings come from the environment at runtime and never from the image.
           docker image inspect dvc-services:ci --format '{{json .Config.Env}}' | node --input-type=module -e "

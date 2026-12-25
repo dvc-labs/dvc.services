@@ -33,14 +33,7 @@ catch (error) {
 }
 
 const logger = new Logger(config.logLevel, [config.token, config.hallApiKey], { format: config.logFormat });
-if (config.hallApiKey && config.hallApiKey.length < MIN_REDACTED_SECRET_LENGTH) {
-  logger.write('warn', 'hall_key_not_redacted', { detail: `HALLAI_API_KEY is shorter than ${MIN_REDACTED_SECRET_LENGTH} `
-    + 'characters, so console logs cannot redact it safely. Use a longer key in the Worker and here.' });
-}
 const hall = config.hallWorkerUrl && config.hallApiKey ? new HallClient(config.hallWorkerUrl, config.hallApiKey) : undefined;
-if (!hall && (config.hallWorkerUrl || config.hallApiKey)) {
-  logger.write('warn', 'hall_setup_incomplete', { detail: `Set ${config.hallWorkerUrl ? 'HALLAI_API_KEY' : 'WORKER_URL'} to enable /ask.` });
-}
 const audit = new AuditLog(logger);
 const client = new Client({
   ...clientOptions(config.messageLogContent),
@@ -69,6 +62,9 @@ const blocker = new Blocker(logger, {
     operational = false;
     readiness.set('parked', true);
     activity.stop();
+    // As in shutdown: running handlers may still reply and record their cards before the token goes away.
+    const pending = await handlers.settle(SHUTDOWN_INTERACTION_WAIT_MS);
+    if (pending) logger.write('warn', 'park_interactions_abandoned', { pending, waitedMs: SHUTDOWN_INTERACTION_WAIT_MS });
     try { await activity.flush(); await audit.flush(); }
     finally { audit.detach(); await client.destroy(); }
   },
@@ -140,8 +136,6 @@ async function initialise(readyClient: Client<true>): Promise<void> {
   try {
     state = new BotState(config.dataDir);
     bulletinRetired = state.hasMarker(marker);
-    const stats = state.stats();
-    logger.write(stats.journalMode === 'wal' ? 'info' : 'warn', 'storage_ready', { ...stats });
   }
   catch (error) {
     try { state?.close(); } catch { /* Keep the storage error useful. */ }
@@ -154,6 +148,13 @@ async function initialise(readyClient: Client<true>): Promise<void> {
       const removed = state.purgeCompletedApprovals(Date.now() - config.approvalRetentionDays * 86_400_000);
       logger.write('info', 'approvals_purged', { removed, retentionDays: config.approvalRetentionDays });
     } catch (error) { logger.write('warn', 'approvals_purge_failed', { error: errorSummary(error) }); }
+  }
+  // Diagnostics only, after the purge: a failing count must not disable storage that opened fine.
+  if (state) {
+    try {
+      const stats = state.stats();
+      logger.write(stats.journalMode === 'wal' ? 'info' : 'warn', 'storage_ready', { ...stats });
+    } catch (error) { logger.write('warn', 'storage_stats_failed', { error: errorSummary(error) }); }
   }
   let cherryStatus: CherryStatus = resources.cherryChannels ? 'disabled_setup' : 'off';
   if (resources.cherryChannels) {
@@ -243,7 +244,11 @@ const router = new InteractionRouter({
   },
 });
 
-client.on(Events.InteractionCreate, interaction => { handlers.track(router.handle(interaction)); });
+// A rejection that escapes the router is logged, never rethrown: one bad interaction must not restart the bot.
+client.on(Events.InteractionCreate, interaction => {
+  handlers.track(router.handle(interaction).catch(error => logger.write('error', 'interaction_unhandled', {
+    interactionId: interaction.id, error: errorSummary(error), stack: errorFrames(error) })));
+});
 function observe(event: string, task: () => void): void {
   try { task(); }
   catch (error) { logger.write('warn', event, { error: errorSummary(error) }); }
@@ -288,6 +293,13 @@ health.on('error', error => {
 observeProcess(process, logger, (reason, code) => { void shutdown(reason, code); });
 
 logger.write('info', 'bot_starting', startupFields(config));
+if (config.hallApiKey && config.hallApiKey.length < MIN_REDACTED_SECRET_LENGTH) {
+  logger.write('warn', 'hall_key_not_redacted', { detail: `HALLAI_API_KEY is shorter than ${MIN_REDACTED_SECRET_LENGTH} `
+    + 'characters, so console logs cannot redact it safely. Use a longer key in the Worker and here.' });
+}
+if (!hall && (config.hallWorkerUrl || config.hallApiKey)) {
+  logger.write('warn', 'hall_setup_incomplete', { detail: `Set ${config.hallWorkerUrl ? 'HALLAI_API_KEY' : 'WORKER_URL'} to enable /ask.` });
+}
 if (!supportedRuntime()) {
   logger.write('warn', 'runtime_unsupported', { node: process.versions.node, supported: `${SUPPORTED_NODE_MAJOR}.x` });
 }
