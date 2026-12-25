@@ -188,7 +188,7 @@ test('V2 responses show the escaped question and answer, retain source links, an
   assert.deepEqual(page.allowedMentions, { parse: [], repliedUser: false });
   const text = messageText(page);
   assert.match(text, /\*\*Your question\*\*[\s\S]+\*\*Answer\*\*/);
-  assert.ok(!text.includes('https://example.invalid/'));
+  assert.doesNotMatch(text, /https:\/\/example\.invalid\//);
   assert.ok(!text.includes('<@123456789012345678>'));
   assert.ok(text.includes(source));
   assert.match(text, /Web search used.*Fresh context/); assert.doesNotMatch(text, /Safety checked/);
@@ -337,13 +337,41 @@ test('headings and subtext are neutralised after any mix of quotes, bullets and 
 });
 
 test('crafted replies cannot make the rewriting rules backtrack', () => {
-  const fill = (unit: string) => unit.repeat(Math.floor(16_000 / unit.length));
-  for (const reply of ['# a' + ' '.repeat(15_995) + 'b', fill('[a](<https://x '), '['.repeat(15_970) + '[x]( https://e.example)', fill('\\['),
-    fill('__a'), fill('_a '), fill('*a '), fill('**a'), fill('[a\n'), fill('```a```\n'), fill('- a\n\n```\nb\n```\n'), fill('> - 1. '),
-    fill('x](https://a '), fill('```'), '`' + fill('a``')]) {
+  // Each crafted reply is timed at a quarter of Hall's 16,000-character limit and at the limit itself. Linear rewriting takes
+  // about four times as long; backtracking takes sixteen times or more. Growth is compared rather than a fixed time, because
+  // shared CI runners under coverage are several times slower than a laptop. After a warm-up the two sizes are timed in turn,
+  // five times, keeping the best of each, so a slower stretch of the machine affects both alike. 5 ms absorbs timer noise on
+  // sub-millisecond runs. A real regression fails every attempt, so a case that fails is measured up to twice more.
+  const fill = (unit: string, size: number) => unit.repeat(Math.floor(size / unit.length));
+  const crafted: Array<(size: number) => string> = [size => '# a' + ' '.repeat(size - 4) + 'b', size => fill('[a](<https://x ', size),
+    size => '['.repeat(size - 30) + '[x]( https://e.example)', size => fill('\\[', size), size => fill('__a', size), size => fill('_a ', size),
+    size => fill('*a ', size), size => fill('**a', size), size => fill('[a\n', size), size => fill('```a```\n', size),
+    size => fill('- a\n\n```\nb\n```\n', size), size => fill('> - 1. ', size), size => fill('x](https://a ', size), size => fill('```', size),
+    size => '`' + fill('a``', size - 1)];
+  const time = (reply: string) => {
     const start = performance.now();
     answers(reply);
-    assert.ok(performance.now() - start < 50, reply.slice(0, 20));
+    return performance.now() - start;
+  };
+  const measure = (small: string, reply: string) => {
+    answers(small);
+    answers(reply);
+    let quarter = Infinity, full = Infinity;
+    for (let run = 0; run < 5; run++) {
+      quarter = Math.min(quarter, time(small));
+      full = Math.min(full, time(reply));
+    }
+    // The ceiling is loose: the longest reply Hall can send takes about 15 ms under coverage on a laptop.
+    return { quarter, full, linear: full < 8 * quarter + 5 && full < 250 };
+  };
+  for (const make of crafted) {
+    const small = make(4_000), reply = make(16_000);
+    const label = JSON.stringify(reply.slice(0, 16));
+    assert.ok(reply.length > 15_900 && reply.length <= 16_000 && Math.abs(4 * small.length - reply.length) < 100,
+      `${label}: ${small.length} and ${reply.length} characters`);
+    let timing = measure(small, reply);
+    for (let attempt = 1; attempt < 3 && !timing.linear; attempt++) timing = measure(small, reply);
+    assert.ok(timing.linear, `${label}: ${timing.quarter.toFixed(1)} ms, then ${timing.full.toFixed(1)} ms`);
   }
 });
 
@@ -398,7 +426,7 @@ test('a citation larger than a V2 card is displayed as inert text without a part
   const pages = hallCards('A question', { ...hallReply, reply: `[Source](${url})\nEnding.` }, '', scope.userId, false);
   assert.ok(pages.length > 1);
   const text = pages.map(messageText).join('\n');
-  assert.ok(!text.includes('https://example.com/'));
+  assert.doesNotMatch(text, /https:\/\/example\.com\//);
   assert.match(text, /Ending\./);
 });
 

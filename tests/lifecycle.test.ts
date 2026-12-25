@@ -191,7 +191,12 @@ test('REST rate limits log the bucketed route and timing, never the URL, token, 
     ['discord_invalid_requests', 'warn', undefined]]);
   assert.deepEqual([lines[0]!.method, lines[0]!.retryAfterMs, lines[0]!.limit, lines[0]!.scope], ['POST', 800, 5, 'user']);
   assert.deepEqual([lines[3]!.count, lines[3]!.remainingTimeMs], [500, 420_000]);
-  assert.ok(raw.every(line => !line.includes(token) && !line.includes('discord.com') && !line.includes('bucket-hash')));
+  // Only these fields, so no request URL, major parameter or bucket hash under any name.
+  for (const line of lines.slice(0, 3)) {
+    assert.deepEqual(Object.keys(line).sort(), ['event', 'global', 'level', 'limit', 'method', 'retryAfterMs', 'route', 'scope', 'timestamp']);
+  }
+  const hidden = [token, 'https://', '/api/v10/', '222222222222222222', '666666666666666666', 'bucket-hash'];
+  assert.ok(raw.every(line => hidden.every(value => !line.includes(value))));
 });
 
 test('discord.js warnings are forwarded; its debug stream only at LOG_LEVEL=debug, scrubbed and redacted', () => {
