@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType, Collection, MessageFlags,
   PermissionFlagsBits, PermissionsBitField, RESTJSONErrorCodes, Routes, type Client, type Guild, type TextChannel } from 'discord.js';
+import { ApplicantIneligibleError } from '../src/cherry-creek.js';
 import { DiscordBulletinGateway, DiscordMinecrafterGateway, DiscordVerificationGateway, discordPanelRepository,
   logChannelChatCopyBlockReason, preflight } from '../src/discord.js';
+import { SetupError } from '../src/errors.js';
 import { ensureVerificationPanel } from '../src/panel.js';
 import { BULLETIN_JOIN_REASON, BULLETIN_LEAVE_REASON, BULLETIN_PANEL_BUTTON, BULLETIN_VERIFY_BUTTON,
   hasEnabledButton, MINECRAFTER_ROLE_REASON, VERIFY_CUSTOM_ID } from '../src/policy.js';
@@ -31,13 +33,27 @@ function preflightFixture() {
   }]));
   const roles = new Map<string, { id: string; managed: boolean; permissions: PermissionsBitField }>([[config.verificationRoleId,
     { id: config.verificationRoleId, managed: false, permissions: new PermissionsBitField(PermissionFlagsBits.ViewChannel) }]]);
+  // Like discord.js, an ID that is not a viewable channel of this guild rejects instead of resolving to null.
+  const channelErrors = new Map<string, Error>();
   const guild = { id: config.guildId,
     members: { fetchMe: async () => me },
     roles: { fetch: async (id: string) => roles.get(id), cache: roles, everyone: publicRole },
-    channels: { fetch: async (id: string) => channels.get(id) },
+    channels: { fetch: async (id: string) => {
+      const found = channels.get(id);
+      if (found && !channelErrors.has(id)) return found;
+      throw channelErrors.get(id) ?? discordError(RESTJSONErrorCodes.UnknownChannel, 404);
+    } },
   };
-  const client = { application: { id: config.applicationId }, guilds: { fetch: async () => guild } };
-  return { config, me, channels, roles, hierarchy, memberView, guild, client: client as unknown as Client<true> };
+  const guilds = { fetch: async (id: string): Promise<typeof guild> => {
+    if (id !== guild.id) throw discordError(RESTJSONErrorCodes.UnknownGuild, 404);
+    return guild;
+  } };
+  const client = { application: { id: config.applicationId }, guilds };
+  return { config, me, channels, channelErrors, roles, hierarchy, memberView, guild, guilds, client: client as unknown as Client<true> };
+}
+
+function discordError(code: number | string, status?: number): Error {
+  return Object.assign(new Error('private REST details'), { code, ...(status ? { status } : {}) });
 }
 
 test('startup accepts the documented permissions and requires View Audit Log without Administrator', async () => {
@@ -288,4 +304,101 @@ test('the Bulletin gateway reads both flags from one member fetch and changes a 
     ['remove', { user: '1', role: roleId, reason: BULLETIN_LEAVE_REASON }],
   ]);
   assert.deepEqual(calls[0], ['fetch', { user: '1', force: true, cache: false }]);
+});
+
+test('a wrong GUILD_ID or channel ID fails startup with an error that names the variable', async () => {
+  const variables = [['verificationChannelId', 'VERIFICATION_CHANNEL_ID'], ['commandsChannelId', 'COMMANDS_CHANNEL_ID'],
+    ['logsChannelId', 'LOGS_CHANNEL_ID'], ['modChannelId', 'MOD_CHANNEL_ID'], ['minecraftChannelId', 'MINECRAFT_CHANNEL_ID']] as const;
+  const wrong = '123456789012345678';
+  // Unknown, not viewable, in another server (discord.js's own error), or not a text channel.
+  for (const failure of ['unknown', 'missing_access', 'other_guild', 'voice'] as const) {
+    for (const [key, name] of variables) {
+      const f = preflightFixture();
+      Object.assign(f.config, { modChannelId: TEST_MOD_CHANNEL_ID, minecraftChannelId: TEST_MINECRAFT_CHANNEL_ID, [key]: wrong });
+      if (failure === 'voice') f.channels.set(wrong, { ...f.channels.get(f.config.commandsChannelId)!, id: wrong, type: ChannelType.GuildVoice });
+      else if (failure !== 'unknown') {
+        f.channels.set(wrong, { ...f.channels.get(f.config.commandsChannelId)!, id: wrong });
+        f.channelErrors.set(wrong, failure === 'missing_access' ? discordError(RESTJSONErrorCodes.MissingAccess, 403)
+          : discordError('GuildChannelUnowned'));
+      }
+      await assert.rejects(preflight(f.client, f.config), (error: unknown) => error instanceof SetupError
+        && error.message === name + ' must be a standard text channel in GUILD_ID that the bot can view.', failure + ' ' + name);
+    }
+  }
+  // Anything else, such as an outage, keeps its own error for the operator line.
+  const outage = preflightFixture();
+  const unavailable = discordError('ECONNRESET');
+  outage.channelErrors.set(outage.config.logsChannelId, unavailable);
+  await assert.rejects(preflight(outage.client, outage.config), (error: unknown) => error === unavailable);
+
+  for (const error of [discordError(RESTJSONErrorCodes.UnknownGuild, 404), discordError(RESTJSONErrorCodes.MissingAccess, 403)]) {
+    const f = preflightFixture();
+    f.guilds.fetch = async () => { throw error; };
+    await assert.rejects(preflight(f.client, f.config),
+      { name: 'SetupError', message: 'The bot is not a member of GUILD_ID. Check the ID and invite the bot to that server.' });
+  }
+  const f = preflightFixture();
+  await assert.rejects(preflight(f.client, { ...f.config, guildId: wrong }), /not a member of GUILD_ID/);
+});
+
+test('the moderation channel check names any ordinary role that can view it, read from the live cache', async () => {
+  const f = preflightFixture();
+  const bulletinRoleId = '999999999999999999';
+  const minecrafterRoleId = '999999999999999998';
+  for (const id of [bulletinRoleId, minecrafterRoleId]) {
+    f.roles.set(id, { id, managed: false, permissions: new PermissionsBitField(PermissionFlagsBits.ViewChannel) });
+  }
+  Object.assign(f.config, { bulletinRoleId, modChannelId: TEST_MOD_CHANNEL_ID, minecraftChannelId: TEST_MINECRAFT_CHANNEL_ID });
+  const { guild, cherryChannels } = await preflight(f.client, f.config);
+  const gateway = new DiscordMinecrafterGateway(guild, f.config, minecrafterRoleId, cherryChannels!.mod);
+  assert.equal(gateway.moderationChannelViewer(), undefined);
+  await gateway.assertRoleAssignable();
+  for (const [id, label] of [[f.config.guildId, '@everyone'], [f.config.verificationRoleId, '<@&' + f.config.verificationRoleId + '>'],
+    [bulletinRoleId, '<@&' + bulletinRoleId + '>'], [minecrafterRoleId, '<@&' + minecrafterRoleId + '>']]) {
+    f.memberView.set(TEST_MOD_CHANNEL_ID, new Set([id!]));
+    assert.equal(gateway.moderationChannelViewer(), label);
+  }
+  // A visible Minecrafter role disables only Cherry Creek; the other roles stop startup.
+  await preflight(f.client, f.config);
+  await assert.rejects(gateway.assertRoleAssignable(), /remove View Channel from the Minecrafter role/);
+  f.memberView.set(TEST_MOD_CHANNEL_ID, new Set([bulletinRoleId]));
+  await assert.rejects(preflight(f.client, f.config), /Keep MOD_CHANNEL_ID private/);
+  // A role that no longer exists cannot see the channel.
+  f.roles.delete(bulletinRoleId);
+  assert.equal(gateway.moderationChannelViewer(), undefined);
+});
+
+test('Minecrafter eligibility failures say why, and membership is read fresh from Discord', async () => {
+  const f = preflightFixture();
+  const roleId = '999999999999999999';
+  const userId = '888888888888888888';
+  f.roles.set(roleId, { id: roleId, managed: false, permissions: new PermissionsBitField() });
+  let member: { roles: string[]; user: { bot: boolean }; pending: boolean } | Error = { roles: [], user: { bot: false }, pending: false };
+  let reads = 0;
+  Object.assign(f.guild, { client: { rest: { get: async () => {
+    reads++;
+    if (member instanceof Error) throw member;
+    return member;
+  } } } });
+  const gateway = new DiscordMinecrafterGateway(f.guild as unknown as Guild, f.config, roleId,
+    f.channels.get(TEST_MOD_CHANNEL_ID) as unknown as TextChannel);
+  const ineligible = (reason: string) => (error: unknown) => error instanceof ApplicantIneligibleError && error instanceof SetupError
+    && error.reason === reason && /must still have access/.test(error.message);
+  await assert.rejects(gateway.prepareAward(userId), ineligible('no_access'));
+  member = { roles: [f.config.verificationRoleId], user: { bot: true }, pending: false };
+  await assert.rejects(gateway.prepareAward(userId), ineligible('no_access'));
+  member = { roles: [f.config.verificationRoleId], user: { bot: false }, pending: true };
+  await assert.rejects(gateway.prepareAward(userId), ineligible('pending'));
+  assert.equal(await gateway.isMember(userId), true);
+  member = discordError(RESTJSONErrorCodes.UnknownMember, 404);
+  await assert.rejects(gateway.prepareAward(userId), ineligible('left'));
+  assert.equal(await gateway.isMember(userId), false);
+  const outage = discordError(RESTJSONErrorCodes.MissingAccess, 403);
+  member = outage;
+  await assert.rejects(gateway.isMember(userId), (error: unknown) => error === outage);
+  // A setup fault is not an ineligible applicant.
+  f.hierarchy.set(roleId, 0);
+  await assert.rejects(gateway.prepareAward(userId), (error: unknown) => error instanceof SetupError
+    && !(error instanceof ApplicantIneligibleError) && /above the Minecrafter role/.test(error.message));
+  assert.equal(reads, 7);
 });

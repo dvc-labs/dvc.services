@@ -33,10 +33,36 @@ export interface MinecrafterGateway {
   readonly roleId: string;
   prepareAward(userId: string): Promise<() => Promise<void>>;
   hasRole(userId: string, roleId: string): Promise<boolean>;
+  isMember(userId: string): Promise<boolean>;
+  // The first ordinary role (@everyone, verification, Bulletin or Minecrafter) that can view MOD_CHANNEL_ID, if any.
+  moderationChannelViewer(): string | undefined;
 }
+
+// An applicant who left, is pending, or lost access: expected during review, unlike a setup or Discord fault.
+export class ApplicantIneligibleError extends SetupError {
+  override name = 'ApplicantIneligibleError';
+  constructor(readonly reason: 'left' | 'pending' | 'no_access', message: string) { super(message); }
+}
+
+// Thrown by persist() only, so the storage handler in review() never claims a Discord failure as a storage fault.
+class StorageFailure extends Error {
+  override name = 'StorageFailure';
+  constructor(readonly operation: string, cause: unknown) { super(operation, { cause }); }
+}
+
+function persist<T>(operation: string, run: () => T): T {
+  try { return run(); }
+  catch (error) { throw new StorageFailure(operation, error); }
+}
+
 type Decision = 'accepted' | 'declined';
-type Review = { decision: Decision; moderatorId: string; at: number; notification?: string };
+// moderatorId completed the review; approvedBy is the earlier moderator whose Accept saved the approval, when different.
+type Review = { decision: Decision; moderatorId: string; at: number; approvedBy?: { id: string; at: number }; notification?: string };
 type CherryInteraction = ChatInputCommandInteraction | ModalSubmitInteraction | ButtonInteraction;
+type ReviewSkip = 'already_closed' | 'card_deleted' | 'already_accepted' | 'in_progress' | 'queue_busy';
+type SubmitRejection = 'not_eligible' | 'invalid_username' | 'cooldown' | 'busy';
+// What a failed pending check had done, for the operator line.
+type PendingCheck = { indexed?: boolean; pages: number };
 
 function reviewId(request: CherryRequest, decision: Decision): string {
   return CHERRY_REVIEW_PREFIX + decision + ':' + request.applicantId + ':' + request.username;
@@ -59,6 +85,7 @@ function requestCard(request: CherryRequest, review?: Review) {
       { name: 'Status', value: review ? review.decision === 'accepted' ? 'Accepted' : 'Declined' : 'Awaiting review' },
       ...(review ? [
         { name: 'Reviewed by', value: userMention(review.moderatorId) + ' · ' + discordTime(review.at) },
+        ...(review.approvedBy ? [{ name: 'Approved by', value: userMention(review.approvedBy.id) + ' · ' + discordTime(review.approvedBy.at) }] : []),
         ...(review.notification ? [{ name: 'Minecraft notification', value: review.notification }] : []),
       ] : []),
     ], { accentColor: CHERRY_COLOR, ...(review ? {} : { buttons: [
@@ -183,10 +210,11 @@ export class CherryCreek {
     }
   }
 
-  private async hasPendingRequest(applicantId: string): Promise<boolean> {
+  private async hasPendingRequest(applicantId: string, progress: PendingCheck): Promise<boolean> {
     // Fetching a card needs Read Message History too, and a missing permission must block rather than pass.
     this.assertCanReadHistory();
-    if (!this.store.hasMarker(this.indexMarker)) return this.scanForPendingRequest(applicantId);
+    progress.indexed = this.store.hasMarker(this.indexMarker);
+    if (!progress.indexed) return this.scanForPendingRequest(applicantId, progress);
     const { guildId } = this.config;
     for (const requestId of this.store.openRequests(guildId, this.mod.id, applicantId)) {
       let message;
@@ -204,7 +232,7 @@ export class CherryCreek {
   }
 
   // Fallback until the open-request index exists: reads the moderation channel from newest to oldest.
-  private async scanForPendingRequest(applicantId: string): Promise<boolean> {
+  private async scanForPendingRequest(applicantId: string, progress: PendingCheck): Promise<boolean> {
     const deadline = this.now() + HISTORY_CHECK_BUDGET_MS;
     const assertCanCheck = () => {
       if (this.now() >= deadline) throw new SetupError('Cherry Creek moderation history check exceeded its time budget.');
@@ -214,6 +242,7 @@ export class CherryCreek {
     assertCanCheck();
     for (;;) {
       const messages = await this.mod.messages.fetch({ limit: HISTORY_PAGE_SIZE, cache: false, ...(before ? { before } : {}) });
+      progress.pages++;
       assertCanCheck();
       if (messages.some(message => message.author.id === this.config.applicationId
         && hasMatchingButton(message.components.map(component => component.toJSON()),
@@ -226,17 +255,23 @@ export class CherryCreek {
   }
 
   async submit(interaction: ModalSubmitInteraction): Promise<void> {
+    const applicantId = interaction.user.id;
     if (!this.eligible(interaction)) {
+      this.rejectSubmission(applicantId, 'not_eligible');
       await this.reply(interaction, 'Request unavailable', 'Verify in dvc.labs, then open a new /cherrycreek form.');
       return;
     }
     const username = interaction.fields.getTextInputValue(USERNAME_FIELD).trim();
     if (!JAVA_USERNAME.test(username)) {
+      this.rejectSubmission(applicantId, 'invalid_username');
       await this.reply(interaction, 'Check your Java username', 'Use 3–16 letters, numbers, or underscores. Run /cherrycreek to try again.');
       return;
     }
-    const applicantId = interaction.user.id;
-    if (this.submitting.has(applicantId) || this.submitting.size >= 5 || !this.submissionCooldown.take(applicantId)) {
+    // In this order, so a busy queue never spends the member's cooldown.
+    const rejection = this.submitting.has(applicantId) ? 'cooldown' : this.submitting.size >= 5 ? 'busy'
+      : this.submissionCooldown.take(applicantId) ? undefined : 'cooldown';
+    if (rejection) {
+      this.rejectSubmission(applicantId, rejection);
       await this.reply(interaction, 'Please wait', 'Give your request a minute before submitting another one.');
       return;
     }
@@ -244,11 +279,14 @@ export class CherryCreek {
     try {
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       let pending: boolean;
-      try { pending = await this.hasPendingRequest(applicantId); }
+      const started = this.now();
+      const progress: PendingCheck = { pages: 0 };
+      try { pending = await this.hasPendingRequest(applicantId, progress); }
       catch (error) {
         this.audit.record({ event: 'cherry_pending_check_failed', title: 'Cherry Creek pending request check failed',
           outcome: 'history_unconfirmed', userId: applicantId, channelId: this.mod.id, discord: false, level: 'warn',
-          detail: error instanceof SetupError ? error.message : errorSummary(error) });
+          durationMs: Math.max(0, this.now() - started), detail: error instanceof SetupError ? error.message : errorSummary(error),
+          consoleFields: { pagesScanned: progress.pages, indexed: progress.indexed } });
         await this.reply(interaction, 'Request not sent', 'The bot couldn’t check for a pending request. Please try again later or ask a moderator.');
         return;
       }
@@ -256,6 +294,15 @@ export class CherryCreek {
         this.audit.record({ event: 'cherry_request_blocked', title: 'Cherry Creek request already pending',
           outcome: 'already_pending', userId: applicantId, channelId: this.mod.id, discord: false });
         await this.reply(interaction, 'Request already pending', 'You already have an open Cherry Creek request. Please wait for the team to review it.');
+        return;
+      }
+      // Re-checked just before posting: channel permissions can change after startup, and the card names the applicant.
+      const viewer = this.minecrafter.moderationChannelViewer();
+      if (viewer) {
+        this.audit.record({ event: 'cherry_request_withheld', title: 'Cherry Creek request withheld', outcome: 'moderation_channel_visible',
+          userId: applicantId, channelId: this.mod.id, priority: 'critical', level: 'error',
+          detail: `MOD_CHANNEL_ID is visible to ${viewer}. Remove View Channel from that role; requests stay unsent until then.` });
+        await this.reply(interaction, 'Request not sent', 'Cherry Creek requests are paused while staff fix a setting. Please try again later.');
         return;
       }
       let messageId: string;
@@ -290,19 +337,22 @@ export class CherryCreek {
     const staff = interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)
       || interaction.memberPermissions?.has(PermissionFlagsBits.ModerateMembers);
     const messageId = interaction.message.id;
+    const actorId = interaction.user.id;
     if (!action || interaction.guildId !== this.config.guildId || interaction.channelId !== this.mod.id
       || interaction.message.author.id !== botId || interaction.user.bot || !staff) {
       if (interaction.guildId === this.config.guildId) this.audit.record({ event: 'cherry_review_denied',
-        title: 'Cherry Creek review denied', outcome: 'invalid_source_or_permission', actorId: interaction.user.id,
+        title: 'Cherry Creek review denied', outcome: 'invalid_source_or_permission', actorId,
         channelId: interaction.channelId, discord: false });
       await this.reply(interaction, 'Staff review only', 'Use the buttons on a pending request in the moderation channel.');
       return;
     }
     if (this.reviewing.has(messageId)) {
+      this.skipReview(actorId, messageId, 'in_progress');
       await this.reply(interaction, 'Review in progress', 'Give the bot a moment, then check the request card.');
       return;
     }
     if (this.reviewing.size >= 5) {
+      this.skipReview(actorId, messageId, 'queue_busy');
       await this.reply(interaction, 'Review queue busy', 'The bot is handling other requests. Please try again shortly.');
       return;
     }
@@ -318,19 +368,24 @@ export class CherryCreek {
       if (!message || message.author.id !== botId
         || !hasEnabledButton(message.components.map(component => component.toJSON()), interaction.customId)) {
         this.forgetRequest(key);
+        this.skipReview(actorId, messageId, message ? 'already_closed' : 'card_deleted');
         await this.reply(interaction, 'Request already closed', 'This request was already reviewed or removed.');
         return;
       }
       let approval: CherryApproval | undefined;
+      // Only set when an earlier click already recorded the role grant and the applicant has left since.
+      let applicantLeft = false;
       try {
-        const existing = this.store.get(key);
+        const existing = persist('get', () => this.store.get(key));
         if (existing && (existing.applicantId !== action.applicantId
           || (action.decision === 'accepted' && existing.roleId !== this.minecrafter.roleId))) {
+          this.reviewConflict(actorId, action.applicantId, messageId, 'approval_mismatch');
           await this.reply(interaction, 'Approval requires staff attention',
             'The saved approval no longer matches this card or the configured Minecrafter role. Ask the server owner to reconcile it.');
           return;
         }
         if (existing?.announcementId) {
+          this.skipReview(actorId, messageId, 'already_accepted');
           await this.reply(interaction, 'Request already accepted', 'This approval and its Minecraft announcement were already saved.');
           return;
         }
@@ -346,62 +401,104 @@ export class CherryCreek {
             }
           }
           if (roleHeld) {
+            this.reviewConflict(actorId, action.applicantId, messageId, 'role_already_held');
             await this.reply(interaction, 'Approval cannot be declined',
-              'The Minecrafter role was confirmed or is already held. Ask the server owner to reconcile the role and Paper whitelist.');
+              'Minecrafter was already granted or is already held. Use Accept to close the request, '
+              + 'or ask the server owner to remove the role and the Paper whitelist entry first.');
             return;
           }
-          this.store.cancelUnconfirmed(key);
+          persist('cancelUnconfirmed', () => this.store.cancelUnconfirmed(key));
         }
         if (action.decision === 'accepted') {
-          approval = existing ?? { ...key, applicantId: action.applicantId, moderatorId: interaction.user.id,
+          const next = existing ?? { ...key, applicantId: action.applicantId, moderatorId: actorId,
             roleId: this.minecrafter.roleId, approvedAt: this.now() };
-          let grant: () => Promise<void>;
-          try { grant = await this.minecrafter.prepareAward(action.applicantId); }
-          catch (error) {
-            this.logRoleFailure(interaction, approval, 'preflight_failed', error);
-            await this.reply(interaction, 'Applicant could not be approved',
-              'Check that the applicant is still verified and that the bot can assign Minecrafter. Try Accept again or use Decline if the request should be closed.');
-            return;
+          approval = next;
+          if (existing?.roleConfirmed) {
+            // The grant is already recorded, so only the card and the notice are left. Eligibility no longer matters:
+            // checking it again would leave the request stuck once the applicant leaves or loses access.
+            try { applicantLeft = !await this.minecrafter.isMember(action.applicantId); }
+            catch (error) {
+              this.audit.record({ event: 'cherry_applicant_check_failed', title: 'Cherry Creek applicant could not be checked',
+                outcome: 'membership_unconfirmed', actorId, targetUserId: action.applicantId, channelId: this.mod.id,
+                discord: false, level: 'warn', detail: errorSummary(error), consoleFields: { requestMessageId: messageId } });
+              await this.reply(interaction, 'Could not check applicant',
+                'Discord did not confirm whether the applicant is still in dvc.labs. Try Accept again in a moment.');
+              return;
+            }
+          } else {
+            let grant: () => Promise<void>;
+            try { grant = await this.minecrafter.prepareAward(action.applicantId); }
+            catch (error) {
+              if (error instanceof ApplicantIneligibleError) {
+                this.audit.record({ event: 'cherry_applicant_ineligible', title: 'Cherry Creek applicant not eligible',
+                  outcome: 'applicant_' + error.reason, actorId, targetUserId: action.applicantId, roleId: next.roleId,
+                  channelId: this.mod.id, priority: 'important', fields: [this.requestLink(messageId)] });
+                await this.reply(interaction, 'Applicant could not be approved',
+                  (error.reason === 'left' ? 'The applicant left dvc.labs.' : 'The applicant no longer has access to dvc.labs.')
+                  + ' Use Decline to close the request, or Accept again once they have access.');
+                return;
+              }
+              this.logRoleFailure(interaction, next, 'preflight_failed', error);
+              await this.reply(interaction, 'Applicant could not be approved',
+                'Check that the applicant is still verified and that the bot can assign Minecrafter. Try Accept again or use Decline if the request should be closed.');
+              return;
+            }
+            if (!existing) persist('begin', () => this.store.begin(next));
+            try { await grant(); }
+            catch (error) {
+              this.logRoleFailure(interaction, next, 'role_unconfirmed', error);
+              await this.reply(interaction, 'Minecrafter role not confirmed',
+                'No announcement was sent. Retry Accept, or use Decline if the role was not granted and the request should be closed.');
+              return;
+            }
+            persist('confirmRole', () => this.store.confirmRole(key));
           }
-          if (!existing) this.store.begin(approval);
-          try { await grant(); }
-          catch (error) {
-            this.logRoleFailure(interaction, approval, 'role_unconfirmed', error);
-            await this.reply(interaction, 'Minecrafter role not confirmed',
-              'No announcement was sent. Retry Accept, or use Decline if the role was not granted and the request should be closed.');
-            return;
-          }
-          this.store.confirmRole(key);
         }
       } catch (error) {
+        // Anything else, such as a failed reply, goes to the router's interaction_failed handling.
+        if (!(error instanceof StorageFailure)) throw error;
         this.audit.record({ event: 'cherry_approval_storage_failed', title: 'Cherry Creek approval could not be saved',
-          outcome: 'storage_unconfirmed', actorId: interaction.user.id, targetUserId: action.applicantId,
-          channelId: this.mod.id, priority: 'critical', level: 'error', detail: errorSummary(error), fields: [this.requestLink(messageId)] });
+          outcome: 'storage_unconfirmed', actorId, targetUserId: action.applicantId,
+          channelId: this.mod.id, priority: 'critical', level: 'error', detail: errorSummary(error.cause),
+          fields: [this.requestLink(messageId)], consoleFields: { operation: error.operation } });
         await this.reply(interaction, 'Approval save not confirmed',
           'No announcement was sent. Ask the server owner to check the bot’s storage before trying again.');
         return;
       }
-      const review: Review = { decision: action.decision, moderatorId: approval?.moderatorId ?? interaction.user.id,
-        at: approval?.approvedAt ?? this.now(),
-        ...(action.decision === 'accepted' ? { notification: 'Delivery not confirmed yet. Check the Minecraft channel before notifying manually.' } : {}) };
+      // The clicking moderator completes the review; an earlier moderator whose Accept saved the approval keeps that credit.
+      const approvedBy = approval && approval.moderatorId !== actorId ? { id: approval.moderatorId, at: approval.approvedAt } : undefined;
+      const review: Review = { decision: action.decision, moderatorId: actorId,
+        at: approval && !approvedBy ? approval.approvedAt : this.now(), ...(approvedBy ? { approvedBy } : {}),
+        ...(action.decision === 'accepted' ? { notification: applicantLeft ? 'Not sent: the applicant left dvc.labs before the notice.'
+          : 'Delivery not confirmed yet. Check the Minecraft channel before notifying manually.' } : {}) };
+      const credit = approvedBy ? [{ name: 'Approved by', value: userMention(approvedBy.id) }] : [];
       // Save the final decision to Discord and remove both buttons before an outbound ping.
       // A restart or a later click cannot reopen an accepted request.
       try { await this.mod.messages.edit(messageId, requestCard(action, review)); }
       catch (error) {
         this.audit.record({ event: 'cherry_review_failed', title: 'Cherry Creek review could not be saved', outcome: 'decision_unconfirmed',
-          actorId: review.moderatorId, targetUserId: action.applicantId, channelId: this.mod.id,
-          fields: [this.requestLink(messageId)], priority: 'critical', detail: errorSummary(error) });
+          actorId, targetUserId: action.applicantId, channelId: this.mod.id,
+          fields: [this.requestLink(messageId), ...credit], priority: 'critical', detail: errorSummary(error) });
         await this.reply(interaction, 'Review not confirmed', 'Check the moderation card before trying again. No announcement was attempted.');
         return;
       }
       this.forgetRequest(key);
       this.audit.record({ event: 'cherry_request_reviewed', title: 'Cherry Creek request reviewed', outcome: review.decision,
-        actorId: review.moderatorId, targetUserId: action.applicantId, channelId: this.mod.id,
+        actorId, targetUserId: action.applicantId, channelId: this.mod.id,
         ...(approval ? { roleId: approval.roleId } : {}),
-        fields: [this.requestLink(messageId)], priority: 'important' });
+        fields: [this.requestLink(messageId), ...credit], priority: 'important' });
       if (review.decision === 'declined') {
         await this.reply(interaction, 'Request declined',
           'The moderation card is closed. If you already whitelisted this Java account in Paper, remove it there too.');
+        return;
+      }
+      if (applicantLeft) {
+        // A welcome that mentions someone who left helps nobody; the card records why it was not sent.
+        this.audit.record({ event: 'cherry_notice_skipped', title: 'Cherry Creek approval notice skipped', outcome: 'applicant_left',
+          actorId, targetUserId: action.applicantId, channelId: this.minecraft.id,
+          fields: [this.requestLink(messageId), ...credit], priority: 'important' });
+        await this.reply(interaction, 'Request accepted · no notice',
+          'The card is closed. The Minecrafter role was already granted, but the applicant has left dvc.labs, so no announcement was sent.');
         return;
       }
       let announcementId: string;
@@ -412,8 +509,8 @@ export class CherryCreek {
         announcementId = announcement.id;
       } catch (error) {
         this.audit.record({ event: 'cherry_notice_failed', title: 'Cherry Creek approval notice unconfirmed',
-          outcome: 'delivery_unconfirmed', actorId: review.moderatorId, targetUserId: action.applicantId,
-          channelId: this.minecraft.id, fields: [this.requestLink(messageId)], priority: 'critical', detail: errorSummary(error) });
+          outcome: 'delivery_unconfirmed', actorId, targetUserId: action.applicantId,
+          channelId: this.minecraft.id, fields: [this.requestLink(messageId), ...credit], priority: 'critical', detail: errorSummary(error) });
         await this.reply(interaction, 'Accepted · notification unconfirmed',
           'The decision is saved. Check the Minecraft channel before sending a notification yourself.');
         return;
@@ -432,10 +529,29 @@ export class CherryCreek {
           priority: 'critical', detail: errorSummary(error) });
       }
       this.audit.record({ event: 'cherry_notice_sent', title: 'Cherry Creek applicant notified', outcome: 'sent',
-        actorId: review.moderatorId, targetUserId: action.applicantId, channelId: this.minecraft.id,
-        fields: [this.requestLink(messageId), { name: 'Announcement', value: link }], priority: 'important' });
+        actorId, targetUserId: action.applicantId, channelId: this.minecraft.id,
+        fields: [this.requestLink(messageId), { name: 'Announcement', value: link }, ...credit], priority: 'important' });
       await this.reply(interaction, 'Request accepted', 'The Minecrafter role is set and the applicant was notified in the Minecraft channel. ' + link);
     } finally { this.reviewing.delete(messageId); }
+  }
+
+  // Console only: the reviewer already sees the reply, and nothing needs the owner.
+  private skipReview(actorId: string, messageId: string, reason: ReviewSkip): void {
+    this.audit.record({ event: 'cherry_review_skipped', title: 'Cherry Creek review skipped', outcome: reason,
+      actorId, channelId: this.mod.id, discord: false, consoleFields: { requestMessageId: messageId } });
+  }
+
+  // The reviewer is told to ask the server owner, so the owner gets a card too.
+  private reviewConflict(actorId: string, applicantId: string, messageId: string, reason: 'approval_mismatch' | 'role_already_held'): void {
+    this.audit.record({ event: 'cherry_review_conflict', title: 'Cherry Creek approval needs reconciling', outcome: reason,
+      actorId, targetUserId: applicantId, channelId: this.mod.id, priority: 'critical', level: 'error',
+      fields: [this.requestLink(messageId)] });
+  }
+
+  // Never includes the submitted username, not even when it is invalid.
+  private rejectSubmission(userId: string, reason: SubmitRejection): void {
+    this.audit.record({ event: 'cherry_submit_rejected', title: 'Cherry Creek request rejected', outcome: reason,
+      userId, channelId: this.mod.id, discord: false });
   }
 
   // A row that outlives its card only costs one extra fetch in the next pending check, so failures are logged, not fatal.

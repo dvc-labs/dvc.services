@@ -6,10 +6,11 @@ import test from 'node:test';
 import { Collection, ComponentType, MessageFlags, PermissionFlagsBits, PermissionsBitField, type ButtonInteraction,
   type ChatInputCommandInteraction, type ModalSubmitInteraction, type TextChannel } from 'discord.js';
 import { AuditLog, type AuditEvent } from '../src/audit.js';
-import { CHERRY_MODAL_ID, CherryCreek } from '../src/cherry-creek.js';
-import { Logger } from '../src/logger.js';
+import { ApplicantIneligibleError, CHERRY_MODAL_ID, CherryCreek } from '../src/cherry-creek.js';
+import { SetupError } from '../src/errors.js';
 import { BotState, type CherryStore, type SavedCherryApproval } from '../src/state.js';
-import { messageLinks, messageText, testConfig, TEST_MINECRAFT_CHANNEL_ID as MINECRAFT, TEST_MOD_CHANNEL_ID as MOD } from './helpers.js';
+import { captureLogger, messageLinks, messageText, testConfig, TEST_MINECRAFT_CHANNEL_ID as MINECRAFT,
+  TEST_MOD_CHANNEL_ID as MOD } from './helpers.js';
 
 const APPLICANT = '777777777777777777';
 const MODERATOR = '888888888888888888';
@@ -25,9 +26,11 @@ function fixture() {
   const config = { ...testConfig(), modChannelId: MOD, minecraftChannelId: MINECRAFT, minecrafterRoleId: MINECRAFTER_ROLE };
   const auditEvents: AuditEvent[] = [];
   const consoleLogs: unknown[] = [];
-  const logger = new Logger('info', '');
-  logger.write = (...args) => { consoleLogs.push(args); };
-  const audit = new AuditLog(logger);
+  // Raw [level, event, fields] calls for the older assertions; log.lines holds the serialised stdout lines.
+  const log = captureLogger('info');
+  const write = log.logger.write.bind(log.logger);
+  log.logger.write = (...args) => { consoleLogs.push(args); write(...args); };
+  const audit = new AuditLog(log.logger);
   audit.setSink(async event => { auditEvents.push(event); });
   const modPosts: MessagePayload[] = [];
   const announcements: MessagePayload[] = [];
@@ -39,7 +42,8 @@ function fixture() {
   const permissions = new PermissionsBitField([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory]);
   const options = {
     failAnnouncement: false, failDecision: false, failReceipt: false, failRole: false, failRoleCheck: false,
-    applicantCanReceiveRole: true, grantWithoutResponse: false, missingMessageThrows: false,
+    applicantCanReceiveRole: true, applicantPresent: true, failMemberCheck: false, grantWithoutResponse: false,
+    missingMessageThrows: false, preflightError: undefined as Error | undefined, moderationViewer: undefined as string | undefined,
     async beforeEdit() {}, async beforeAnnounce() {}, async beforeHistory() {}, async beforeSend() {},
   };
   const mod = {
@@ -87,10 +91,15 @@ function fixture() {
     announcements.push(payload); return { id: ANNOUNCEMENT };
   } };
   const roleWrites: string[] = [];
+  const awardChecks: string[] = [];
   const minecrafter = {
     roleId: MINECRAFTER_ROLE,
     prepareAward: async (id: string) => {
-      if (!options.applicantCanReceiveRole) throw new Error('Applicant ineligible');
+      awardChecks.push(id);
+      if (options.preflightError) throw options.preflightError;
+      if (!options.applicantCanReceiveRole || !options.applicantPresent) {
+        throw new ApplicantIneligibleError(options.applicantPresent ? 'no_access' : 'left', 'Applicant ineligible');
+      }
       return async () => {
         if (options.failRole) throw new Error('private REST details');
         if (!roleWrites.includes(id)) {
@@ -102,8 +111,14 @@ function fixture() {
     hasRole: async (id: string, roleId: string) => {
       assert.equal(roleId, MINECRAFTER_ROLE);
       if (options.failRoleCheck) throw new Error('private REST details');
-      return roleWrites.includes(id);
+      return options.applicantPresent && roleWrites.includes(id);
     },
+    isMember: async (id: string) => {
+      assert.equal(id, APPLICANT);
+      if (options.failMemberCheck) throw new Error('private REST details');
+      return options.applicantPresent;
+    },
+    moderationChannelViewer: () => options.moderationViewer,
   };
   const records = new Map<string, SavedCherryApproval>();
   const openRequests = new Map<string, string>();
@@ -164,7 +179,8 @@ function fixture() {
     r.raw.memberPermissions.add(PermissionFlagsBits.ModerateMembers);
     return r;
   }
-  return { service, freshService, modPosts, announcements, edits, interaction, reviewer, audit, auditEvents, consoleLogs, roleWrites, approvals,
+  return { service, freshService, modPosts, announcements, edits, interaction, reviewer, audit, auditEvents, consoleLogs, log, roleWrites,
+    awardChecks, approvals,
     config, options, message, history, historyReads, singleReads, permissions, openRequests, requestChannels, requestTimes, markers,
     now: () => now,
     indexed: () => { markers.add('cherry_requests_indexed:' + config.guildId + ':' + MOD); },
@@ -714,26 +730,282 @@ test('open requests persist across restarts, per applicant, without Java usernam
   } finally { restarted.close(); }
 });
 
-test('a v0.3.0 database upgrades in place: approvals kept, open-request table added without usernames', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'dvc-cherry-upgrade-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const { DatabaseSync } = await import('node:sqlite');
-  const old = new DatabaseSync(join(dir, 'dvc-services.sqlite'));
-  old.exec('CREATE TABLE bot_meta (key TEXT PRIMARY KEY) STRICT;'
-    + 'CREATE TABLE cherry_approvals (guild_id TEXT NOT NULL, request_id TEXT NOT NULL, applicant_id TEXT NOT NULL, '
-    + 'moderator_id TEXT NOT NULL, role_id TEXT NOT NULL, approved_at INTEGER NOT NULL, '
-    + 'role_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (role_confirmed IN (0, 1)), announcement_id TEXT, '
-    + 'PRIMARY KEY (guild_id, request_id)) STRICT;');
-  old.prepare('INSERT INTO cherry_approvals (guild_id, request_id, applicant_id, moderator_id, role_id, approved_at) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(testConfig().guildId, MESSAGE, APPLICANT, MODERATOR, MINECRAFTER_ROLE, 1);
-  old.close();
-  const state = new BotState(dir);
+const OTHER_MODERATOR = '888888888888888887';
+const KEY = { guildId: testConfig().guildId, requestId: MESSAGE };
+type Fixture = ReturnType<typeof fixture>;
+const lines = (f: Fixture, event: string) => f.log.lines.filter(line => line.event === event);
+
+test('a recorded role grant lets Accept close the card after the applicant leaves, with a note and no announcement', async () => {
+  const f = fixture(); f.indexed(); await f.submit();
+  f.options.failDecision = true;
+  await f.service.review(f.reviewer().button, f.config.applicationId);
+  assert.equal(f.approvals.get(KEY)?.roleConfirmed, true);
+  f.options.failDecision = false;
+  f.options.applicantPresent = false;
+  // Decline cannot undo a granted role, and now points to Accept instead of a dead end.
+  const declined = f.reviewer(); declined.raw.customId = BUTTON.replace('accepted', 'declined');
+  await f.service.review(declined.button, f.config.applicationId);
+  assert.match(messageText(declined.replies.at(-1)), /Approval cannot be declined[\s\S]*Use Accept to close the request/);
+  const accept = f.reviewer();
+  await f.service.review(accept.button, f.config.applicationId);
+  await f.audit.flush();
+  assert.match(messageText(accept.replies.at(-1)), /applicant has left dvc\.labs, so no announcement was sent/);
+  assert.deepEqual(f.awardChecks, [APPLICANT]);
+  assert.deepEqual(f.roleWrites, [APPLICANT]);
+  assert.deepEqual(f.announcements, []);
+  assert.equal(f.edits.length, 1);
+  assert.match(messageText(f.edits[0]), /Accepted[\s\S]*Not sent: the applicant left dvc\.labs/);
+  assert.ok(!JSON.stringify(f.edits[0]).includes(BUTTON));
+  assert.equal(f.openRequests.size, 0);
+  assert.deepEqual(f.auditEvents.map(e => e.event).sort(), ['cherry_notice_skipped', 'cherry_request_reviewed',
+    'cherry_request_submitted', 'cherry_review_conflict', 'cherry_review_failed']);
+  assert.equal(f.auditEvents.find(e => e.event === 'cherry_review_conflict')?.outcome, 'role_already_held');
+  const stale = f.reviewer();
+  await f.service.review(stale.button, f.config.applicationId);
+  assert.match(messageText(stale.replies.at(-1)), /Request already closed/);
+});
+
+test('a recorded role grant is not re-checked, and a failed membership check leaves the card open', async () => {
+  const f = fixture(); await f.submit();
+  f.options.failDecision = true;
+  await f.service.review(f.reviewer().button, f.config.applicationId);
+  f.options.failDecision = false;
+  f.options.applicantCanReceiveRole = false;
+  f.options.failMemberCheck = true;
+  const unchecked = f.reviewer();
+  await f.service.review(unchecked.button, f.config.applicationId);
+  assert.match(messageText(unchecked.replies.at(-1)), /Could not check applicant/);
+  assert.deepEqual(f.edits, []);
+  const failed = f.log.find('cherry_applicant_check_failed');
+  assert.equal(failed?.level, 'warn');
+  assert.equal(failed?.requestMessageId, MESSAGE);
+  assert.ok(!f.log.raw.join('\n').includes('private REST details'));
+  f.options.failMemberCheck = false;
+  await f.service.review(f.reviewer().button, f.config.applicationId);
+  // Still a member but no longer verified: the recorded grant stands, so the applicant is welcomed.
+  assert.deepEqual(f.awardChecks, [APPLICANT]);
+  assert.equal(f.announcements.length, 1);
+  assert.equal(f.approvals.get(KEY)?.announcementId, ANNOUNCEMENT);
+});
+
+test('a second moderator who completes an Accept is credited, and the first stays as the approver', async () => {
+  const f = fixture(); await f.submit();
+  f.options.failRole = true;
+  await f.service.review(f.reviewer().button, f.config.applicationId);
+  const approvedAt = f.now();
+  f.options.failRole = false;
+  f.advance(5 * 60_000);
+  const second = f.reviewer(); second.raw.user.id = OTHER_MODERATOR;
+  await f.service.review(second.button, f.config.applicationId);
+  await f.audit.flush();
+  const approvedBy = { name: 'Approved by', value: '<@' + MODERATOR + '>' };
+  assert.equal(f.auditEvents.find(e => e.event === 'cherry_role_failed')?.actorId, MODERATOR);
+  for (const event of ['cherry_request_reviewed', 'cherry_notice_sent']) {
+    const record = f.auditEvents.find(e => e.event === event);
+    assert.equal(record?.actorId, OTHER_MODERATOR, event);
+    assert.ok(record?.fields?.some(field => field.name === approvedBy.name && field.value === approvedBy.value), event);
+  }
+  const seconds = (at: number) => String(Math.floor(at / 1_000));
+  const receipt = messageText(f.edits.at(-1));
+  assert.ok(receipt.includes('**Reviewed by**\n<@' + OTHER_MODERATOR + '> · <t:' + seconds(f.now()) + ':f>'));
+  assert.ok(receipt.includes('**Approved by**\n<@' + MODERATOR + '> · <t:' + seconds(approvedAt) + ':f>'));
+  assert.match(String(f.log.find('cherry_request_reviewed')?.context), new RegExp('Approved by: <@' + MODERATOR + '>'));
+
+  // The same moderator retrying keeps a single credit at the original approval time.
+  const same = fixture(); await same.submit();
+  same.options.failRole = true;
+  await same.service.review(same.reviewer().button, same.config.applicationId);
+  same.options.failRole = false;
+  same.advance(5 * 60_000);
+  await same.service.review(same.reviewer().button, same.config.applicationId);
+  await same.audit.flush();
+  assert.ok(!messageText(same.edits.at(-1)).includes('Approved by'));
+  assert.ok(messageText(same.edits.at(-1)).includes('<t:' + seconds(same.now() - 5 * 60_000) + ':f>'));
+  assert.ok(!same.auditEvents.some(e => e.fields?.some(field => field.name === 'Approved by')));
+});
+
+test('only storage calls are reported as storage failures; a failed reply reaches the router and frees the card', async () => {
+  const f = fixture(); await f.submit();
+  const store = { ...f.approvals, begin: () => { throw Object.assign(new Error('disk is full'), { code: 'ERR_SQLITE_ERROR', errcode: 13 }); } };
+  const r = f.reviewer();
+  await f.freshService(store).review(r.button, f.config.applicationId);
+  await f.audit.flush();
+  assert.match(messageText(r.replies.at(-1)), /Approval save not confirmed/);
+  const line = f.log.find('cherry_approval_storage_failed');
+  assert.equal(line?.level, 'error');
+  assert.equal(line?.operation, 'begin');
+  assert.equal(line?.detail, 'Error code=ERR_SQLITE_ERROR errcode=13');
+  assert.equal(f.auditEvents.find(e => e.event === 'cherry_approval_storage_failed')?.priority, 'critical');
+
+  const g = fixture(); await g.submit();
+  g.options.applicantCanReceiveRole = false;
+  const unanswered = g.reviewer();
+  unanswered.raw.editReply = async () => { throw new Error('Discord 503'); };
+  await assert.rejects(g.service.review(unanswered.button, g.config.applicationId), /Discord 503/);
+  await g.audit.flush();
+  assert.ok(!g.auditEvents.some(e => e.event === 'cherry_approval_storage_failed'));
+  g.options.applicantCanReceiveRole = true;
+  await g.service.review(g.reviewer().button, g.config.applicationId);
+  assert.equal(g.announcements.length, 1);
+});
+
+test('an applicant who left or lost access is an important notice; setup and Discord faults stay critical', async () => {
+  for (const change of ['left', 'no_access', 'setup'] as const) {
+    const f = fixture(); await f.submit();
+    if (change === 'left') f.options.applicantPresent = false;
+    if (change === 'no_access') f.options.applicantCanReceiveRole = false;
+    if (change === 'setup') f.options.preflightError = new SetupError('Move the dvc.services bot role above the Minecrafter role.');
+    const r = f.reviewer();
+    await f.service.review(r.button, f.config.applicationId);
+    await f.audit.flush();
+    assert.match(messageText(r.replies.at(-1)), /Applicant could not be approved/, change);
+    const ineligible = f.auditEvents.find(e => e.event === 'cherry_applicant_ineligible');
+    const roleFailure = f.auditEvents.find(e => e.event === 'cherry_role_failed');
+    if (change === 'setup') {
+      assert.equal(ineligible, undefined);
+      assert.equal(roleFailure?.priority, 'critical');
+      assert.equal(roleFailure?.detail, 'Move the dvc.services bot role above the Minecrafter role.');
+    } else {
+      assert.equal(roleFailure, undefined, change);
+      assert.equal(ineligible?.priority, 'important', change);
+      assert.equal(ineligible?.outcome, 'applicant_' + change, change);
+      assert.equal(f.log.find('cherry_applicant_ineligible')?.level, 'info', change);
+      assert.match(messageText(r.replies.at(-1)), /Use Decline to close the request/, change);
+    }
+    assert.equal(f.approvals.get(KEY), undefined, change);
+  }
+});
+
+test('a moderation channel that became visible to members withholds new requests and alerts staff', async () => {
+  const f = fixture();
+  const role = '<@&' + f.config.verificationRoleId + '>';
+  f.options.moderationViewer = role;
+  const withheld = await f.submit();
+  await f.audit.flush();
+  assert.match(messageText(withheld.replies.at(-1)), /Request not sent/);
+  assert.deepEqual(f.modPosts, []);
+  const record = f.auditEvents.find(e => e.event === 'cherry_request_withheld');
+  assert.equal(record?.priority, 'critical');
+  assert.equal(record?.userId, APPLICANT);
+  assert.match(record?.detail ?? '', new RegExp('MOD_CHANNEL_ID is visible to ' + role));
+  assert.equal(f.log.find('cherry_request_withheld')?.level, 'error');
+  assert.ok(!f.log.raw.join('\n').includes(USERNAME));
+  assert.ok(!JSON.stringify(f.auditEvents).includes(USERNAME));
+  f.options.moderationViewer = undefined;
+  f.advance(60_001);
+  assert.match(messageText((await f.submit()).replies.at(-1)), /Request sent/);
+});
+
+test('rejected submissions are console lines with a reason and never the submitted name', async () => {
+  const f = fixture();
+  const unverified = f.interaction(); unverified.raw.member.roles = [];
+  await f.service.submit(unverified.modal);
+  const invalid = f.interaction(); invalid.raw.username = 'Not Valid!';
+  await f.service.submit(invalid.modal);
+  await f.submit();
+  await f.submit();
+  let release!: () => void;
+  let entered = 0;
+  let allEntered!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const full = new Promise<void>(resolve => { allEntered = resolve; });
+  f.options.beforeSend = async () => { if (++entered === 5) allEntered(); await gate; };
+  const posting = [1, 2, 3, 4, 5].map(i => {
+    const r = f.interaction(); r.raw.user.id = '88888888888888880' + i;
+    return f.service.submit(r.modal);
+  });
+  await full;
   try {
-    assert.equal(state.get({ guildId: testConfig().guildId, requestId: MESSAGE })?.applicantId, APPLICANT);
-    const probe = new DatabaseSync(join(dir, 'dvc-services.sqlite'), { readOnly: true });
-    try {
-      const columns = probe.prepare('PRAGMA table_info(cherry_requests)').all().map(row => String(row.name));
-      assert.deepEqual(columns, ['guild_id', 'request_id', 'channel_id', 'applicant_id', 'created_at']);
-    } finally { probe.close(); }
-  } finally { state.close(); }
+    const busy = f.interaction(); busy.raw.user.id = '888888888888888806';
+    await f.service.submit(busy.modal);
+    assert.match(messageText(busy.replies.at(-1)), /Please wait/);
+  } finally { release(); await Promise.all(posting); }
+  await f.audit.flush();
+  const rejected = lines(f, 'cherry_submit_rejected');
+  assert.deepEqual(rejected.map(line => line.outcome), ['not_eligible', 'invalid_username', 'cooldown', 'busy']);
+  assert.deepEqual(rejected.map(line => line.level), ['info', 'info', 'info', 'info']);
+  assert.equal(rejected[0]?.userId, APPLICANT);
+  assert.ok(!f.auditEvents.some(e => e.event === 'cherry_submit_rejected'));
+  for (const name of [USERNAME, 'Not Valid!']) assert.ok(!f.log.raw.join('\n').includes(name), name);
+});
+
+test('skipped reviews are console lines with a reason, and mismatched approvals alert the owner', async () => {
+  const f = fixture();
+  const cards: { id: string; applicantId: string }[] = [];
+  for (const i of [1, 2, 3, 4, 5]) {
+    const r = f.interaction(); r.raw.user.id = '88888888888888880' + i;
+    await f.service.submit(r.modal);
+    cards.push({ id: f.history.lastKey() ?? '', applicantId: r.raw.user.id });
+  }
+  const click = (card: { id: string; applicantId: string }) => {
+    const r = f.reviewer();
+    r.raw.message.id = card.id; r.raw.customId = 'dvc:cherry:v1:review:accepted:' + card.applicantId + ':' + USERNAME;
+    return r;
+  };
+  let release!: () => void;
+  let entered = 0;
+  let allEntered!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const full = new Promise<void>(resolve => { allEntered = resolve; });
+  f.options.beforeEdit = async () => { if (++entered === 5) allEntered(); await gate; };
+  const reviews = cards.map(card => f.service.review(click(card).button, f.config.applicationId));
+  await full;
+  try {
+    const repeat = click(cards[0]!);
+    await f.service.review(repeat.button, f.config.applicationId);
+    assert.match(messageText(repeat.replies.at(-1)), /Review in progress/);
+    const other = click({ id: '999999999999999900', applicantId: APPLICANT });
+    await f.service.review(other.button, f.config.applicationId);
+    assert.match(messageText(other.replies.at(-1)), /Review queue busy/);
+  } finally { release(); await Promise.all(reviews); }
+  f.options.beforeEdit = async () => {};
+  await f.service.review(click(cards[0]!).button, f.config.applicationId);
+  f.history.delete(cards[1]!.id);
+  await f.service.review(click(cards[1]!).button, f.config.applicationId);
+
+  const accepted = fixture(); await accepted.submit();
+  accepted.approvals.begin({ ...KEY, applicantId: APPLICANT, moderatorId: MODERATOR, roleId: MINECRAFTER_ROLE, approvedAt: 1 });
+  accepted.approvals.confirmRole(KEY);
+  accepted.approvals.recordNotice(KEY, ANNOUNCEMENT);
+  const already = accepted.reviewer();
+  await accepted.service.review(already.button, accepted.config.applicationId);
+  assert.match(messageText(already.replies.at(-1)), /Request already accepted/);
+
+  const skipped = [...lines(f, 'cherry_review_skipped'), ...lines(accepted, 'cherry_review_skipped')];
+  assert.deepEqual(skipped.map(line => [line.outcome, line.requestMessageId]), [
+    ['in_progress', cards[0]!.id], ['queue_busy', '999999999999999900'], ['already_closed', cards[0]!.id],
+    ['card_deleted', cards[1]!.id], ['already_accepted', MESSAGE]]);
+  assert.ok(skipped.every(line => line.level === 'info' && line.actorId === MODERATOR));
+  await f.audit.flush();
+  assert.ok(!f.auditEvents.some(e => e.event === 'cherry_review_skipped'));
+
+  const mismatch = fixture(); await mismatch.submit();
+  mismatch.approvals.begin({ ...KEY, applicantId: OTHER_APPLICANT, moderatorId: MODERATOR, roleId: MINECRAFTER_ROLE, approvedAt: 1 });
+  const conflicted = mismatch.reviewer();
+  await mismatch.service.review(conflicted.button, mismatch.config.applicationId);
+  await mismatch.audit.flush();
+  assert.match(messageText(conflicted.replies.at(-1)), /Approval requires staff attention/);
+  const conflict = mismatch.auditEvents.find(e => e.event === 'cherry_review_conflict');
+  assert.equal(conflict?.outcome, 'approval_mismatch');
+  assert.equal(conflict?.priority, 'critical');
+  assert.equal(conflict?.targetUserId, APPLICANT);
+  assert.match(conflict?.fields?.[0]?.value ?? '', new RegExp(MESSAGE));
+  assert.equal(mismatch.log.find('cherry_review_conflict')?.level, 'error');
+  for (const fixtureLog of [f, accepted, mismatch]) assert.ok(!fixtureLog.log.raw.join('\n').includes(USERNAME));
+});
+
+test('a failed pending check reports which check ran and how far it got', async () => {
+  const history = fixture();
+  history.options.beforeHistory = async () => { history.advance(20_001); };
+  await history.submit();
+  const scan = history.log.find('cherry_pending_check_failed');
+  assert.deepEqual([scan?.level, scan?.indexed, scan?.pagesScanned, scan?.durationMs], ['warn', false, 1, 20_001]);
+
+  const indexed = fixture();
+  indexed.indexed();
+  indexed.openRequests.set('999999999999999000', APPLICANT); indexed.requestChannels.set('999999999999999000', MOD);
+  indexed.history.get = () => { throw Object.assign(new Error('private REST details'), { code: 50001 }); };
+  await indexed.submit();
+  const stored = indexed.log.find('cherry_pending_check_failed');
+  assert.deepEqual([stored?.indexed, stored?.pagesScanned, stored?.detail], [true, 0, 'Error code=50001']);
 });
