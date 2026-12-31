@@ -12,7 +12,7 @@ Use GitHub's **Security → Report a vulnerability** feature for this repository
 
 https://github.com/dvc-labs/dvc.services/security/advisories/new
 
-If that form is ever unavailable, send Dave a direct message in the dvc.labs Discord server and ask for a private reporting channel before sending sensitive material. Do not post a vulnerability publicly merely to get attention.
+If that form is ever unavailable, ask Dave for a private reporting channel before sending sensitive material: by direct message in the dvc.labs Discord server, or, with only a GitHub account, in a public issue that asks for a contact and contains no details. Do not post a vulnerability publicly merely to get attention.
 
 Include the affected commit/version, a concise description, expected impact, and minimal reproduction steps using a test application/server. Remove tokens, personal data, and private channel content. Please allow time for investigation and a fix before public disclosure; no guaranteed response time or paid bounty is offered.
 

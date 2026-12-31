@@ -19,10 +19,17 @@ requests.
 
 ## Reporting
 
-In the dvc.labs Discord server, send Dave a direct message. Without access to the server, report the issue, pull
-request or comment with GitHub's **Report content** option (in its ⋯ menu): that report goes privately to GitHub's
-staff, who act on any repository, and needs only a GitHub account. Reports are handled confidentially. Security
-problems go through private vulnerability reporting instead, as described in [SECURITY.md](SECURITY.md).
+In the dvc.labs Discord server, send Dave a direct message. Without access to the server, you have two routes that
+need only a GitHub account:
+
+- Report the issue, pull request or comment to GitHub: choose **Report content** in its ⋯ menu, then **Report abuse
+  to GitHub Support**, or use GitHub's [abuse report form](https://support.github.com/contact/report-abuse). The
+  report goes privately to GitHub's staff, who can act on any repository.
+- To reach Dave himself, open an issue that only asks for a private contact, with no details; he answers with a
+  private channel.
+
+Reports are handled confidentially. Security problems go through private vulnerability reporting instead, as
+described in [SECURITY.md](SECURITY.md).
 
 ## Enforcement
 
