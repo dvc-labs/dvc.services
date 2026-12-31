@@ -5,7 +5,7 @@ import test from 'node:test';
 import { GatewayIntentBits, IntentsBitField, MessageFlags, Partials, PermissionFlagsBits, PermissionsBitField } from 'discord.js';
 import { REQUIRED_GATEWAY_INTENTS, clientOptions, gatewayFailureHint } from '../src/client-options.js';
 import { commands } from '../src/commands.js';
-import { loadConfig, parseHealthHost, parsePort } from '../src/config.js';
+import { configSecrets, githubFeedSetup, loadConfig, parseHealthHost, parsePort } from '../src/config.js';
 import { errorFrames, errorSummary } from '../src/logger.js';
 import { assertSafeMemberRole, memberRoleWarning, Cooldown, hasEnabledButton, isTrustedVerificationButton, VERIFY_CUSTOM_ID } from '../src/policy.js';
 import { verificationPanel } from '../src/ui.js';
@@ -156,6 +156,28 @@ test('the optional Hall connection accepts an HTTPS origin and rejects credentia
   for (const value of ['http://hall.example', 'https://user:pass@hall.example', 'https://hall.example/api/chat',
     'https://hall.example/?redirect=1', 'https://hall.example/#fragment']) {
     assert.throws(() => loadConfig({ ...environment(), WORKER_URL: value }), /WORKER_URL/);
+  }
+});
+
+test('the GitHub feed needs a channel, the relay origin and a long, separate key; the poll interval is bounded', () => {
+  const key = 'relay-key-'.padEnd(40, 'k');
+  const token = 'unit-test-token'.padEnd(40, 't');
+  const off = loadConfig(environment());
+  assert.deepEqual([off.githubChannelId, off.githubRelayUrl, off.githubRelayKey, off.githubPollSeconds, githubFeedSetup(off)],
+    [undefined, undefined, undefined, 30, 'off']);
+  const on = loadConfig({ ...environment(), GITHUB_CHANNEL_ID: ' 888888888888888888 ', GITHUB_RELAY_URL: 'https://relay.example/',
+    GITHUB_RELAY_KEY: ` ${key} `, GITHUB_POLL_SECONDS: ' 60 ' });
+  assert.deepEqual([on.githubChannelId, on.githubRelayUrl, on.githubRelayKey, on.githubPollSeconds, githubFeedSetup(on)],
+    ['888888888888888888', 'https://relay.example', key, 60, 'configured']);
+  assert.equal(githubFeedSetup(loadConfig({ ...environment(), GITHUB_RELAY_URL: 'https://relay.example' })), 'incomplete');
+  assert.ok(configSecrets({ ...environment(), GITHUB_RELAY_KEY: key }).includes(key));
+  for (const [name, value] of [['GITHUB_CHANNEL_ID', 'channel'], ['GITHUB_CHANNEL_ID', environment().LOGS_CHANNEL_ID],
+    ['GITHUB_RELAY_URL', 'http://relay.example'], ['GITHUB_RELAY_URL', 'https://relay.example/v1/feed'],
+    ['GITHUB_RELAY_KEY', 'short'], ['GITHUB_RELAY_KEY', `${key} x`], ['GITHUB_RELAY_KEY', `${key}é`],
+    ['GITHUB_RELAY_KEY', 'k'.repeat(257)], ['GITHUB_RELAY_KEY', token],
+    ['GITHUB_POLL_SECONDS', '14'], ['GITHUB_POLL_SECONDS', '301'], ['GITHUB_POLL_SECONDS', '1e2']] as const) {
+    assert.throws(() => loadConfig({ ...environment(), DISCORD_TOKEN: token, [name]: value }),
+      new RegExp(name), `${name}=${value}`);
   }
 });
 

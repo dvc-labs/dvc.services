@@ -12,8 +12,12 @@ export interface CardField { name: string; value: string }
 interface CardOptions {
   accentColor?: number;
   thumbnail?: string;
+  // What the thumbnail shows, for screen readers.
+  thumbnailDescription?: string;
   buttons?: ButtonBuilder[];
   footer?: string;
+  // Replaces the default note when the fields do not fit; cards whose details are not in the console say so.
+  overflowNote?: string;
 }
 
 export const NO_MENTIONS = { parse: [] as never[], repliedUser: false };
@@ -60,7 +64,8 @@ export function card(title: string, description = '', fields: readonly CardField
   const header = new TextDisplayBuilder().setContent(heading);
   if (options.thumbnail) {
     container.addSectionComponents(new SectionBuilder().addTextDisplayComponents(header)
-      .setThumbnailAccessory(new ThumbnailBuilder().setURL(options.thumbnail).setDescription('Discord profile picture')));
+      .setThumbnailAccessory(new ThumbnailBuilder().setURL(options.thumbnail)
+        .setDescription(options.thumbnailDescription ?? 'Discord profile picture')));
   } else container.addTextDisplayComponents(header);
   if (fields.length) {
     const parts: string[] = [];
@@ -68,7 +73,7 @@ export function card(title: string, description = '', fields: readonly CardField
     for (const field of fields) {
       const block = '**' + field.name + '**\n' + field.value;
       if (length + block.length > 2_500) {
-        parts.push('… Further details are available in the console log.');
+        parts.push(options.overflowNote ?? '… Further details are available in the console log.');
         break;
       }
       parts.push(block); length += block.length + 2;

@@ -106,11 +106,11 @@ type DropWindow = Record<DropReason, number> & { start: number; byEvent: Map<str
 
 // Unknown Channel, Missing Access, Missing Permissions: the logs channel itself is gone or closed to the bot, so every
 // card would fail the same way. Delivery pauses at once and the card waits for the channel instead of being lost.
-const CHANNEL_UNAVAILABLE_CODES: ReadonlySet<number> = new Set([10003, 50001, 50013]);
+export const CHANNEL_UNAVAILABLE_CODES: ReadonlySet<number> = new Set([10003, 50001, 50013]);
 // Other failures (timeouts, Discord 5xx) pause delivery after this many in a row.
 const UNAVAILABLE_AFTER_FAILURES = 3;
 // While paused, one card is tried after each delay instead of a REST call per card; the last delay repeats.
-const PROBE_DELAYS_MS = [30_000, 60_000, 120_000, 300_000];
+export const PROBE_DELAYS_MS: readonly number[] = [30_000, 60_000, 120_000, 300_000];
 // Dropped cards are summarised once per window instead of one console line each.
 const DROP_WINDOW_MS = 60_000;
 

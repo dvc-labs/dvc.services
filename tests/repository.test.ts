@@ -485,7 +485,7 @@ test('.env.example lists every variable the bot reads, and only those besides No
 test('.env.example leaves every secret empty', () => {
   const secrets = read('.env.example').split('\n').filter(line => /^[A-Z][A-Z0-9_]*=/.test(line))
     .map(line => line.split('=')).filter(([name]) => /TOKEN|KEY|SECRET|PASSWORD/.test(name!));
-  assert.deepEqual(secrets.map(([name]) => name), ['DISCORD_TOKEN', 'HALLAI_API_KEY']);
+  assert.deepEqual(secrets.map(([name]) => name), ['DISCORD_TOKEN', 'HALLAI_API_KEY', 'GITHUB_RELAY_KEY']);
   for (const [name, ...value] of secrets) assert.equal(value.join('='), '', name);
 });
 

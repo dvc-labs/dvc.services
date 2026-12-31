@@ -301,6 +301,7 @@ export function startupFields(config: Config): LogFields {
     messageLogContent: config.messageLogContent, hallConfigured: !!(config.hallWorkerUrl && config.hallApiKey),
     bulletinConfigured: !!config.bulletinRoleId, cherryConfigured: !!config.modChannelId,
     adminRoleConfigured: !!config.adminRoleId, explicitPanel: !!config.verificationMessageId,
+    githubFeedConfigured: !!(config.githubChannelId && config.githubRelayUrl && config.githubRelayKey),
     approvalRetentionDays: config.approvalRetentionDays,
   };
 }

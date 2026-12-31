@@ -9,6 +9,7 @@ import { assertSafeMemberRole, BULLETIN_JOIN_REASON, BULLETIN_LEAVE_REASON, BULL
 import { verificationPanel } from './ui.js';
 import { ApplicantIneligibleError, type MinecrafterGateway, type RoleStatus } from './cherry-creek.js';
 import type { VerificationGateway } from './verification.js';
+import { FeedChannelError, type FeedChannel } from './github-feed.js';
 
 function hasErrorCode(error: unknown, ...codes: readonly (number | string)[]): boolean {
   return !!error && typeof error === 'object' && 'code' in error && codes.some(code => code === error.code);
@@ -169,6 +170,29 @@ export function discordPanelRepository(channel: TextChannel, config: Pick<Config
         if (!hasErrorCode(error, RESTJSONErrorCodes.UnknownMessage)) throw error;
       }
     },
+  };
+}
+
+// Opens GITHUB_CHANNEL_ID for the GitHub feed, checking it each time: the feed calls this at start and while paused,
+// so a channel fixed in Discord is picked up without a restart. Read Message History is not needed: the feed only posts.
+export function discordFeedChannel(guild: Guild, channelId: string): () => Promise<FeedChannel> {
+  return async () => {
+    const channel = await guild.channels.fetch(channelId).catch((error: unknown) => {
+      if (hasErrorCode(error, RESTJSONErrorCodes.UnknownChannel, RESTJSONErrorCodes.MissingAccess, 'GuildChannelUnowned')) return null;
+      throw error;
+    });
+    if (!channel) throw new FeedChannelError('unavailable', 'GITHUB_CHANNEL_ID does not name a channel in GUILD_ID that the bot can view.');
+    if (channel.type !== ChannelType.GuildText) {
+      throw new FeedChannelError('wrong_type', 'GITHUB_CHANNEL_ID must be a standard text channel.');
+    }
+    const me = guild.members.me ?? await guild.members.fetchMe();
+    if (!channel.permissionsFor(me).has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks])) {
+      throw new FeedChannelError('unavailable', 'The bot needs View Channel, Send Messages and Embed Links in GITHUB_CHANNEL_ID.');
+    }
+    return { id: channel.id, send: async payload => {
+      const message = await channel.send(payload);
+      return { id: message.id, channelId: message.channelId };
+    } };
   };
 }
 

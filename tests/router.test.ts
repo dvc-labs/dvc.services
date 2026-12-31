@@ -22,7 +22,7 @@ function fixture(kind: 'command' | 'button' | 'modal' = 'button') {
     messageLogContent: true,
     verificationMessageId: undefined, bulletinRoleId: undefined, hallWorkerUrl: undefined, hallApiKey: undefined,
     modChannelId: undefined, minecraftChannelId: undefined, minecrafterRoleId: undefined, dataDir: '/unused/test/data',
-    port: 8080, healthHost: '0.0.0.0', logLevel: 'error', logFormat: 'json', emoji: '', cherryCreekEmoji: '',
+    port: 8080, healthHost: '0.0.0.0', logLevel: 'error', logFormat: 'json', emoji: '', cherryCreekEmoji: '', githubPollSeconds: 30,
   };
   const events: AuditEvent[] = [];
   const awarded: string[] = [];
