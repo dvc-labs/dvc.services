@@ -116,6 +116,8 @@ export class GitHubFeed {
   private unknownRules: string[] = [];
   private backlogWarned = false;
   private readonly alertReported = new Map<number, number>();
+  // An alert acknowledgement that failed this cycle: retried next cycle, without holding up the events.
+  private alertAckFailure: RelayError | undefined;
   private readonly alertCardAt = new Map<string, number>();
   private readonly now: () => number;
   private readonly schedule: (task: () => void, ms: number) => FeedTimer;
@@ -191,20 +193,25 @@ export class GitHubFeed {
     if (!this.isActive()) return this.plan(this.options.pollMs);
     if (this.paused?.reason === 'channel' && !await this.reopen()) return;
     try {
+      this.alertAckFailure = undefined;
       if (!this.statusChecked) await this.checkStatus();
       if (this.postedUnacked) await this.ackPosted(this.postedUnacked);
       this.listing = new AbortController();
       let page: FeedPage;
       try { page = await this.options.relay.list(PAGE_SIZE, FEED_KINDS, this.listing.signal); }
       finally { this.listing = undefined; }
-      this.relayReachable();
       if (page.epoch !== this.epoch) {
-        // A new queue starts again at seq 1: what was remembered belongs to the old one.
+        // A new queue starts again at seq 1 and alert ID 1: what was remembered belongs to the old one.
         this.epoch = page.epoch;
         this.postedUnacked = undefined;
+        this.alertReported.clear();
       }
       await this.report(page);
       const outcome = await this.post(page);
+      // The relay counts as working again only when every request of the cycle went through, so an outage that only
+      // acknowledgements see keeps its start time, its backoff and its card.
+      if (this.alertAckFailure) this.noteRelayFailure(this.alertAckFailure);
+      else this.relayReachable();
       if (outcome === 'halted') return;
       // The channel works again once a whole page went through, or there was nothing to post.
       this.resume();
@@ -371,7 +378,13 @@ export class GitHubFeed {
       this.alertCardAt.set(alert.kind, this.now());
       this.alertReported.set(alert.id, alert.total);
     }
-    await this.options.relay.ackAlert(epoch, alert.id, alert.total);
+    try { await this.options.relay.ackAlert(epoch, alert.id, alert.total); }
+    catch (error) {
+      if (!(error instanceof RelayError)) throw error;
+      // The card is out (alertReported keeps it from repeating); events still flow, and the ack is retried next cycle.
+      this.alertAckFailure ??= error;
+      return;
+    }
     this.alertReported.delete(alert.id);
   }
 
@@ -432,6 +445,12 @@ export class GitHubFeed {
 
   private relayFailed(error: RelayError): void {
     if (error.reason === 'aborted' && this.stopped) return;
+    this.plan(this.noteRelayFailure(error));
+  }
+
+  // Records a failed relay request: the outage keeps its start, so the card comes after 30 minutes however the
+  // failures are spread over cycles. Returns the delay before the next attempt.
+  private noteRelayFailure(error: RelayError): number {
     const now = this.now();
     const down = this.relayDown ??= { since: now, probes: 0, carded: false, keyCarded: false };
     if (down.probes === 0) {
@@ -445,7 +464,7 @@ export class GitHubFeed {
     } else if (!down.carded && !down.keyCarded && now - down.since >= RELAY_CARD_AFTER_MS) {
       down.carded = true;
       this.options.audit.record({ event: 'github_relay_unreachable', title: 'GitHub relay unreachable', outcome: error.reason,
-        priority: 'important', level: 'warn', detail: `The bot could not reach the relay for ${formatDuration(now - down.since)} `
+        priority: 'important', level: 'warn', detail: `Requests to the relay have failed for ${formatDuration(now - down.since)} `
           + `(${error.reason}${error.status ? `, HTTP ${error.status}` : ''}). `
           + (error.reason === 'blocked' ? 'Cloudflare answered instead of the Worker: check the WAF rules and Bot Fight Mode. '
             : error.reason === 'quota' ? 'The Workers Free daily quota may be used up; it resets at midnight UTC. ' : '')
@@ -453,7 +472,7 @@ export class GitHubFeed {
     }
     const delay = error.reason === 'unauthorized' ? UNAUTHORIZED_RETRY_MS : PROBE_DELAYS_MS[Math.min(down.probes, PROBE_DELAYS_MS.length - 1)]!;
     down.probes++;
-    this.plan(delay);
+    return delay;
   }
 
   private relayReachable(): void {

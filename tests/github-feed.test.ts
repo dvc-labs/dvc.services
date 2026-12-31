@@ -568,3 +568,55 @@ test('a post that keeps failing is retried soon, then less often, reported after
   await f.advance(f.nextTimer()!);
   assert.deepEqual([f.sent.map(payload => payload.nonce), f.cards('github_feed_posting').length], [['ghk3j9x21'], 1]);
 });
+
+test('a failing alert acknowledgement never holds up events, and its outage is still timed and reported', async () => {
+  const f = setup();
+  f.relay.items = rawItems(2);
+  f.relay.alerts = [{ id: 3, kind: 'backlog_full', total: 1, acked: 0, firstAt: START, lastAt: START, recent: [] }];
+  f.relay.failAlertAck = new RelayError('http', 500);
+  await f.feed.prepare();
+  f.feed.start(() => true);
+  await f.advance(0);
+  // The card went out once and the events were posted although the acknowledgement failed.
+  assert.deepEqual([f.cards('github_relay_alert').length, f.sent.length, f.nextTimer()], [1, 2, 30_000]);
+  await f.advance(35 * 60_000);
+  assert.deepEqual([f.events('github_relay_unavailable').length, f.cards('github_relay_alert').length], [1, 1]);
+  assert.match(f.cards('github_relay_unreachable')[0]!.detail!, /^Requests to the relay have failed for 3\d min \(http, HTTP 500\)/);
+  f.relay.failAlertAck = undefined;
+  await f.advance(30_000);
+  assert.deepEqual([f.relay.alertAcks, f.cards('github_relay_restored').length], [[{ id: 3, upTo: 1 }], 1]);
+});
+
+test('acknowledgements that keep failing while listing works keep one outage: backoff grows and the card comes', async () => {
+  const f = setup();
+  const items = rawItems(1);
+  items[0]!.kind = 'issues.opened';
+  f.relay.items = items;
+  f.relay.failAck = new RelayError('http', 502);
+  await f.feed.prepare();
+  f.feed.start(() => true);
+  await f.advance(0);
+  const delays: (number | undefined)[] = [];
+  for (let i = 0; i < 9; i++) {
+    delays.push(f.nextTimer());
+    await f.advance(f.nextTimer()!);
+  }
+  assert.deepEqual(delays, [30_000, 60_000, 120_000, 300_000, 300_000, 300_000, 300_000, 300_000, 300_000]);
+  assert.ok(f.relay.lists >= 10);
+  assert.deepEqual([f.events('github_relay_unavailable').length, f.cards('github_relay_unreachable').length], [1, 1]);
+});
+
+test('a new relay queue forgets which alerts were reported, so a reused alert ID still gets its card', async () => {
+  const f = setup();
+  f.relay.alerts = [{ id: 1, kind: 'expired', total: 3, acked: 0, firstAt: START, lastAt: START, recent: [] }];
+  f.relay.failAlertAck = new RelayError('network');
+  await f.feed.prepare();
+  f.feed.start(() => true);
+  await f.advance(0);
+  f.relay.failAlertAck = undefined;
+  f.relay.epoch = 'newone';
+  f.relay.alerts = [{ id: 1, kind: 'too_large', total: 2, acked: 0, firstAt: START, lastAt: START, recent: [] }];
+  await f.advance(30_000);
+  assert.deepEqual(f.cards('github_relay_alert').map(card => card.outcome), ['expired', 'too_large']);
+  assert.deepEqual(f.relay.alertAcks, [{ id: 1, upTo: 2 }]);
+});
