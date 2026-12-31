@@ -31,7 +31,7 @@ What changes for the server:
 
 ### Upgrade steps
 
-The bot's permissions (`268520576`), install scopes, gateway intents and database are unchanged, so it needs no new invite and no backup beyond the usual. Coming from 0.3.x, first follow the [0.4.0 upgrade steps](https://github.com/dvc-labs/dvc.services/blob/33c1246/README.md#upgrade-steps).
+The bot's permissions (`268520576`), install scopes, gateway intents and database are unchanged, so it needs no new invite and no backup beyond the usual. Coming from 0.3.x, first follow the [0.4.0 upgrade steps](https://github.com/dvc-labs/dvc.services/blob/v0.4.0/README.md#upgrade-steps).
 
 1. **Deploy 0.5.0.** Without the GitHub settings nothing else changes; the startup line shows `githubFeedConfigured: false`.
 2. **To turn on the GitHub feed**, set up the [github-relay Worker](#github-feed) first and check that `/v1/status` answers on its own domain. Then create the channel, give the bot View Channel, Send Messages and Embed Links there, and set `GITHUB_CHANNEL_ID`, `GITHUB_RELAY_URL` and `GITHUB_RELAY_KEY` in the bot's runtime environment. Restart.
