@@ -19,9 +19,10 @@ requests.
 
 ## Reporting
 
-Contact Dave privately through dvc.labs or the contact options on [the dvc. website](https://www.davevancauwenberghe.be).
-Reports are handled confidentially. Security problems go through private reporting instead, as described in
-[SECURITY.md](SECURITY.md).
+In the dvc.labs Discord server, send Dave a direct message. Without access to the server, report the issue, pull
+request or comment with GitHub's **Report content** option (in its ⋯ menu): that report goes privately to GitHub's
+staff, who act on any repository, and needs only a GitHub account. Reports are handled confidentially. Security
+problems go through private vulnerability reporting instead, as described in [SECURITY.md](SECURITY.md).
 
 ## Enforcement
 

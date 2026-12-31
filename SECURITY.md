@@ -8,11 +8,11 @@ Security fixes target the latest `0.4.x` release on `main`. Older pre-release ve
 
 Do not disclose an exploitable issue, bot token, or private Discord logs in a public GitHub issue or pull request.
 
-Use GitHub's **Security → Report a vulnerability** feature for this repository when available:
+Use GitHub's **Security → Report a vulnerability** feature for this repository. Private vulnerability reporting is enabled, so it works for anyone with a GitHub account:
 
 https://github.com/dvc-labs/dvc.services/security/advisories/new
 
-If private reporting is not enabled, contact Dave privately through dvc.labs or the contact options on [the dvc. website](https://www.davevancauwenberghe.be). Ask for a private reporting channel before sending sensitive material. Do not post a vulnerability publicly merely to get attention.
+If that form is ever unavailable, send Dave a direct message in the dvc.labs Discord server and ask for a private reporting channel before sending sensitive material. Do not post a vulnerability publicly merely to get attention.
 
 Include the affected commit/version, a concise description, expected impact, and minimal reproduction steps using a test application/server. Remove tokens, personal data, and private channel content. Please allow time for investigation and a fix before public disclosure; no guaranteed response time or paid bounty is offered.
 
