@@ -339,6 +339,26 @@ test('Dependabot updates every CodeQL step in one pull request', () => {
   assert.ok(groups.some(group => steps.every(step => (group.patterns ?? []).some(pattern => matches(pattern, step)))));
 });
 
+interface IssueForm { name: string; description: string; labels?: string[]; body: { type: string; id?: string; validations?: { required?: boolean } }[] }
+
+test('issues open through the bug and feature forms, and security reports go to private reporting', () => {
+  const config = parse(read('.github/ISSUE_TEMPLATE/config.yml')) as { blank_issues_enabled: boolean; contact_links: { url: string }[] };
+  assert.equal(config.blank_issues_enabled, false);
+  assert.deepEqual(config.contact_links.map(link => link.url), ['https://github.com/dvc-labs/dvc.services/security/advisories/new']);
+  const forms = readdirSync(join(root, '.github/ISSUE_TEMPLATE')).filter(file => file !== 'config.yml').sort();
+  assert.deepEqual(forms, ['bug_report.yml', 'feature_request.yml']);
+  const labels = { 'bug_report.yml': 'bug', 'feature_request.yml': 'enhancement' } as const;
+  for (const file of forms) {
+    const form = parse(read(`.github/ISSUE_TEMPLATE/${file}`)) as IssueForm;
+    assert.ok(form.name && form.description, file);
+    assert.deepEqual(form.labels, [labels[file as keyof typeof labels]], file);
+    const ids = form.body.filter(item => item.type !== 'markdown').map(item => item.id);
+    assert.ok(ids.every(id => id && /^[a-z-]+$/.test(id)) && new Set(ids).size === ids.length, file);
+    assert.ok(form.body.some(item => item.validations?.required), file);
+  }
+  assert.match(read('CONTRIBUTING.md'), /\[code of conduct\]\(CODE_OF_CONDUCT\.md\)/);
+});
+
 test('dependencies are pinned to exact versions', () => {
   for (const [name, version] of Object.entries({ ...pkg.dependencies, ...pkg.devDependencies })) {
     assert.match(version, /^\d+\.\d+\.\d+$/, name);

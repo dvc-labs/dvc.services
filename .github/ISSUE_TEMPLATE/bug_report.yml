@@ -1,0 +1,68 @@
+name: Bug report
+description: Something in dvc.services does not work as described.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. For a security problem, use **Report a vulnerability** instead (see SECURITY.md): never put
+        exploitable details, bot tokens or keys in a public issue.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What did the bot do, and where (which command, button, card or channel)?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run /member user:@someone in the commands channel
+        2. Press Next
+        3. …
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Shown by /about and in the bot_starting console line.
+      placeholder: 0.5.0
+    validations:
+      required: true
+  - type: dropdown
+    id: hosting
+    attributes:
+      label: Where the bot runs
+      options:
+        - Docker Compose
+        - loon.host
+        - Another host
+        - Locally (npm run dev)
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Console lines
+      description: >-
+        The relevant JSON lines, such as the event, error and reason fields. Logs already redact the configured secrets;
+        still check that no token, key, private message or member ID you do not want public is left.
+      render: shell
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you submit
+      options:
+        - label: This report contains no tokens, keys, private messages or other people's personal data.
+          required: true
+        - label: This is not a security vulnerability (those go through private reporting).
+          required: true
