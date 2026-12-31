@@ -32,15 +32,24 @@ export interface Config {
   readonly logFormat: LogFormat;
   // Unset keeps Cherry Creek approval rows for as long as the database exists.
   readonly approvalRetentionDays?: number;
+  // The GitHub feed runs only when the channel, the relay origin and the relay key are all set.
+  readonly githubChannelId?: string;
+  readonly githubRelayUrl?: string;
+  readonly githubRelayKey?: string;
+  readonly githubPollSeconds: number;
 }
 
 const DEFAULT_HEALTH_HOST = '0.0.0.0';
 
 // Values to redact even when the configuration is invalid and no Config exists.
 export function configSecrets(env: NodeJS.ProcessEnv = process.env): string[] {
-  return [env.DISCORD_TOKEN?.trim(), env.HALLAI_API_KEY?.trim()].filter((value): value is string => !!value);
+  return [env.DISCORD_TOKEN?.trim(), env.HALLAI_API_KEY?.trim(), env.GITHUB_RELAY_KEY?.trim()]
+    .filter((value): value is string => !!value);
 }
 const MAX_RETENTION_DAYS = 36_500;
+const MIN_RELAY_KEY_LENGTH = 32;
+const MAX_RELAY_KEY_LENGTH = 256;
+const DEFAULT_POLL_SECONDS = 30;
 
 function snowflake(env: NodeJS.ProcessEnv, key: string): string {
   const value = env[key]?.trim();
@@ -50,14 +59,37 @@ function snowflake(env: NodeJS.ProcessEnv, key: string): string {
   return value;
 }
 
-function workerOrigin(value: string | undefined): string | undefined {
+function workerOrigin(name: string, label: string, value: string | undefined): string | undefined {
   if (!value) return undefined;
   const url = URL.parse(value);
   if (!url || url.protocol !== 'https:' || url.username || url.password
     || url.pathname !== '/' || url.search || url.hash) {
-    throw new SetupError('WORKER_URL must be the Hall Worker HTTPS origin, without credentials, a path, or query parameters.');
+    throw new SetupError(`${name} must be the ${label} HTTPS origin, without credentials, a path, or query parameters.`);
   }
   return url.origin;
+}
+
+function relayKey(env: NodeJS.ProcessEnv): string | undefined {
+  const value = env.GITHUB_RELAY_KEY?.trim();
+  if (!value) return undefined;
+  // The key reaches the console only redacted; reusing another secret would let one leak expose both.
+  // Printable ASCII only, so it fits an HTTP header, and short enough for the relay's 512-character header limit.
+  if (!/^[\x21-\x7e]+$/.test(value) || value.length < MIN_RELAY_KEY_LENGTH || value.length > MAX_RELAY_KEY_LENGTH
+    || value === env.DISCORD_TOKEN?.trim() || value === env.HALLAI_API_KEY?.trim()) {
+    throw new SetupError(`GITHUB_RELAY_KEY must be ${MIN_RELAY_KEY_LENGTH} to ${MAX_RELAY_KEY_LENGTH} printable ASCII characters `
+      + 'without spaces, and differ from DISCORD_TOKEN and HALLAI_API_KEY.');
+  }
+  return value;
+}
+
+function pollSeconds(env: NodeJS.ProcessEnv): number {
+  const value = env.GITHUB_POLL_SECONDS?.trim();
+  if (!value) return DEFAULT_POLL_SECONDS;
+  const seconds = Number(value);
+  if (!/^\d+$/.test(value) || seconds < 15 || seconds > 300) {
+    throw new SetupError('GITHUB_POLL_SECONDS must be a whole number of seconds from 15 to 300, or empty.');
+  }
+  return seconds;
 }
 
 function customEmoji(env: NodeJS.ProcessEnv, key: string, fallback: string): string {
@@ -113,6 +145,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new SetupError('LOG_FORMAT must be json or pretty.');
   }
   const approvalRetentionDays = retentionDays(env);
+  const githubChannelId = env.GITHUB_CHANNEL_ID?.trim() ? snowflake(env, 'GITHUB_CHANNEL_ID') : undefined;
+  const githubRelayUrl = workerOrigin('GITHUB_RELAY_URL', 'github-relay Worker', env.GITHUB_RELAY_URL?.trim());
+  const githubRelayKey = relayKey(env);
   const messageLogContent = env.MESSAGE_LOG_CONTENT?.trim().toLowerCase() || 'true';
   if (messageLogContent !== 'true' && messageLogContent !== 'false') {
     throw new SetupError('MESSAGE_LOG_CONTENT must be true or false.');
@@ -134,13 +169,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     minecraftChannelId: env.MINECRAFT_CHANNEL_ID?.trim() ? snowflake(env, 'MINECRAFT_CHANNEL_ID') : undefined,
     minecrafterRoleId: env.MINECRAFTER_ROLE_ID?.trim() ? snowflake(env, 'MINECRAFTER_ROLE_ID') : undefined,
     dataDir: resolve(env.DATA_DIR?.trim() || 'data'),
-    hallWorkerUrl: workerOrigin(env.WORKER_URL?.trim()),
+    hallWorkerUrl: workerOrigin('WORKER_URL', 'Hall Worker', env.WORKER_URL?.trim()),
     hallApiKey: env.HALLAI_API_KEY?.trim() || undefined,
     port,
     healthHost: parseHealthHost(env),
     logLevel: logLevel as LogLevel,
     logFormat,
     ...(approvalRetentionDays === undefined ? {} : { approvalRetentionDays }),
+    ...(githubChannelId ? { githubChannelId } : {}),
+    ...(githubRelayUrl ? { githubRelayUrl } : {}),
+    ...(githubRelayKey ? { githubRelayKey } : {}),
+    githubPollSeconds: pollSeconds(env),
     emoji: customEmoji(env, 'DVC_EMOJI', DVC_EMOJI),
     cherryCreekEmoji: customEmoji(env, 'CHERRY_CREEK_EMOJI', CHERRY_CREEK_EMOJI),
   };
@@ -167,5 +206,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     config.logsChannelId, config.modChannelId, config.minecraftChannelId]).size !== 5) {
     throw new SetupError('MOD_CHANNEL_ID and MINECRAFT_CHANNEL_ID must be separate from each other and the other configured channels.');
   }
+  if (config.githubChannelId && [config.verificationChannelId, config.commandsChannelId, config.logsChannelId,
+    config.modChannelId, config.minecraftChannelId].includes(config.githubChannelId)) {
+    throw new SetupError('GITHUB_CHANNEL_ID must be its own channel, separate from the other configured channels.');
+  }
   return Object.freeze(config);
+}
+
+export type GitHubFeedSetup = 'configured' | 'incomplete' | 'off';
+
+// The feed needs all three settings; one or two of them is a configuration mistake worth a warning.
+export function githubFeedSetup(config: Pick<Config, 'githubChannelId' | 'githubRelayUrl' | 'githubRelayKey'>): GitHubFeedSetup {
+  const set = [config.githubChannelId, config.githubRelayUrl, config.githubRelayKey].filter(Boolean).length;
+  return set === 3 ? 'configured' : set ? 'incomplete' : 'off';
 }

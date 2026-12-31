@@ -3,7 +3,7 @@
 The Discord service bot for **dvc.labs** — a home for dvc. projects, experiments, and a look behind the scenes.
 
 [![CI](https://github.com/dvc-labs/dvc.services/actions/workflows/ci.yml/badge.svg)](https://github.com/dvc-labs/dvc.services/actions/workflows/ci.yml)
-![Version](https://img.shields.io/badge/version-0.4.0-26bcc5)
+![Version](https://img.shields.io/badge/version-0.5.0-26bcc5)
 ![Node.js](https://img.shields.io/badge/Node.js-26_LTS-26bcc5)
 [![MIT](https://img.shields.io/badge/license-MIT-26bcc5)](LICENSE)
 
@@ -21,28 +21,21 @@ The Discord service bot for **dvc.labs** — a home for dvc. projects, experimen
 | `/member user:@someone` | All members with access to application commands | `COMMANDS_CHANNEL_ID` | Public, paginated member information |
 | `/verification` | Members with **Manage Server** | `COMMANDS_CHANNEL_ID` | Creates or refreshes the verification panel; replies privately |
 
-The server permissions remain View Channels, Send Messages, Embed Links, Read Message History, Manage Roles, and View Audit Log (combined value `268520576`), with `bot` and `applications.commands` install scopes. There is no need to reinvite for this release. Give the bot View Channel in the rooms it should observe, and keep the moderation and logs channels private. AutoMod reporting uses View Audit Log. Boost count and level use Discord's [guild data](https://docs.discord.com/developers/resources/guild#guild-object).
+The server permissions remain View Channels, Send Messages, Embed Links, Read Message History, Manage Roles, and View Audit Log (combined value `268520576`), with `bot` and `applications.commands` install scopes. There is no need to reinvite for this release. Give the bot View Channel in the rooms it should observe, and keep the moderation and logs channels private. The optional GitHub channel needs only View Channel, Send Messages and Embed Links. AutoMod reporting uses View Audit Log. Boost count and level use Discord's [guild data](https://docs.discord.com/developers/resources/guild#guild-object).
 
-## Release 0.4.0
+## Release 0.5.0
 
 What changes for the server:
 
-- **More reliable.** A rejected token or intent, an exhausted session budget, or a failed startup check no longer makes the bot restart every minute; it pauses with a clear message (see [Health and restarts](#health-and-restarts)). A Discord outage of the server, a deleted verification panel, or an unreachable logs channel is now reported instead of going unnoticed.
-- **Richer logs channel.** Native audit entries get typed cards with before and after values, joins and leaves show the username, account age, time in the server and roles, voice cards show time in a channel, and username or avatar changes get a card. Gaps and dropped cards are announced. Chat text is only copied from channels ordinary members can read.
-- **Cherry Creek.** Submissions check only the member's own open cards instead of reading the whole moderation channel, requests are withheld if the moderation channel becomes visible to members, and stuck or shared reviews close and credit correctly.
-- **`/ask` and `/member`.** A busy or cooling-down Hall answers privately without a public placeholder, Hall usage is logged per request, Hall outages are posted to staff, answers cannot imitate the bot's footer or hide link destinations, and public member cards show only real profile badges.
-- **Operations.** Node.js 26 LTS, a hardened image without npm, CI scans for secrets and vulnerabilities, and optional `LOG_FORMAT`, `HEALTH_HOST` and `APPROVAL_RETENTION_DAYS` settings.
+- **GitHub feed.** Selected GitHub events from the dvc-labs repositories, and from personal repositories with their own webhook, appear as cards in one channel: published releases, pushes to the default branch, merged pull requests, and repositories that become public. See [GitHub feed](#github-feed). It is optional; without its three settings the bot behaves exactly as in 0.4.0.
 
 ### Upgrade steps
 
-The bot's permissions (`268520576`), install scopes and gateway intents are unchanged, so it does not need a new invite.
+The bot's permissions (`268520576`), install scopes, gateway intents and database are unchanged, so it needs no new invite and no backup beyond the usual. Coming from 0.3.x, first follow the [0.4.0 upgrade steps](https://github.com/dvc-labs/dvc.services/blob/33c1246/README.md#upgrade-steps).
 
-1. **Back up `DATA_DIR`** with the bot stopped. The database schema is upgraded in place at the first start. From 0.4.0 on, a release refuses a database written by a newer one; 0.3.0 does not check, so this backup is the way back to exactly the pre-upgrade state.
-2. **Use Node.js 26.** Docker images already include it. On loon.host, select Node 26 for the build and start settings.
-3. **Check the roles the bot hands out.** In Server Settings → Roles, untick **Mention @everyone, @here, and All Roles** on the verification, Bulletin and Minecrafter roles. Discord's old default role permissions include it, and every member who gets the role could ping the whole server. The bot keeps working but posts a *Role permission to review* card until it is removed. Also make sure none of these roles grants **View Server Insights** or **View Creator Monetization Analytics**: the bot does not start while the verification or Bulletin role grants one, and Cherry Creek stays off while the Minecrafter role does. Keep the bot's own role above these three roles.
-4. **Optional settings.** Add `LOG_FORMAT=pretty` for local development, `HEALTH_HOST=127.0.0.1` if nothing outside the container probes the health endpoints, and `APPROVAL_RETENTION_DAYS` to delete completed Cherry Creek approvals after that many days. Leave them out to keep the defaults.
-5. **Deploy and check.** The console shows `bot_starting`, `storage_ready` (with `schemaVersion`), and `bot_online`; `/readyz` returns 200; the logs channel gets a *dvc.services online* card. With Cherry Creek configured, `cherry_requests_indexed` follows once the background scan finishes. Then verify with a test account, run `/ask` and `/member`, and edit a message in a public channel to see the edit card.
-6. **If the bot pauses** with *dvc.services paused*, the card and the `bot_blocked` console line say what to fix. Fix it, then restart the bot or wait five minutes for the next attempt.
+1. **Deploy 0.5.0.** Without the GitHub settings nothing else changes; the startup line shows `githubFeedConfigured: false`.
+2. **To turn on the GitHub feed**, set up the [github-relay Worker](#github-feed) first and check that `/v1/status` answers on its own domain. Then create the channel, give the bot View Channel, Send Messages and Embed Links there, and set `GITHUB_CHANNEL_ID`, `GITHUB_RELAY_URL` and `GITHUB_RELAY_KEY` in the bot's runtime environment. Restart.
+3. **Check.** The console shows `github_relay_ready` with the relay's rules, and the *dvc.services online* card says that GitHub events are posted. Publish a test release or push to a public test repository: a card follows within the poll interval (30 s by default).
 
 ## Environment variables
 
@@ -50,7 +43,7 @@ Copy [`.env.example`](.env.example) for local or Docker Compose use. On your hos
 
 The seven Discord connection variables must be supplied at runtime; replace the example's ID placeholders with your server's IDs. `DVC_EMOJI` is optional: unset or blank keeps the official dvc. branding, including when copying `.env.example`. Set it to `none` to disable branding, or to an application-owned emoji for a separate test app. SQLite runs in the Node process, so there is no separate database service to configure.
 
-`LOG_FORMAT`, `HEALTH_HOST` and `APPROVAL_RETENTION_DAYS` are optional; see the comments in `.env.example`. If `GUILD_ID` names a server the bot is not in, or a channel ID is unknown, belongs to another server, or is not visible to the bot, startup stops with a message that names the variable at fault.
+`LOG_FORMAT`, `HEALTH_HOST`, `APPROVAL_RETENTION_DAYS` and the `GITHUB_*` settings are optional; see the comments in `.env.example` and [GitHub feed](#github-feed). If `GUILD_ID` names a server the bot is not in, or a channel ID is unknown, belongs to another server, or is not visible to the bot, startup stops with a message that names the variable at fault.
 
 Leave `VERIFICATION_MESSAGE_ID` empty for automatic discovery. If set, it must reference an existing panel from this application in the configured verification channel. A missing or invalid explicit ID stops startup rather than creating a duplicate. Clear it to allow recovery or use the correct ID.
 
@@ -93,6 +86,25 @@ When Hall is busy, in its 12-second cooldown or shutting down, `/ask` and resets
 
 If you no longer have the card, use `/ask reset:true private:true` to clear private context or `/ask reset:true` to clear public context. Omit the prompt. The bot confirms privately and sends no new question. Include a prompt alongside `reset:true` to start a new conversation. Existing Discord messages remain visible to their original audience.
 
+## GitHub feed
+
+GitHub cannot reach the bot directly: dvc.services only makes outbound connections and has no public HTTPS endpoint. A small Cloudflare Worker, github-relay, receives GitHub's webhooks instead. Like the Hall Worker, its code is kept outside this repository. It checks each delivery's signature, keeps only public repositories of the configured owners and the enabled rules, and queues a small item without e-mail addresses. The bot fetches the queue every `GITHUB_POLL_SECONDS` (30 by default) with `GITHUB_RELAY_KEY`, posts each item as a card in `GITHUB_CHANNEL_ID`, and acknowledges it. Events wait in the relay while the bot restarts, is paused or is offline, for up to 7 days.
+
+| Rule | Card |
+| --- | --- |
+| `release.published` | 📦 repository and tag, the release name, pre-release or not, the start of the notes |
+| `push.default` | ⬆️ commit count, branch, the last five commits with links, force-pushes marked |
+| `pull_request.merged` | 🔀 number and title, base branch, who opened and who merged it; Dependabot and other bots are left out |
+| `repository.public` | 🌍 the repository and its description, 10 minutes after it became public, and only if it is still public then |
+
+Cards are Components V2 with the GitHub avatar of whoever published, pushed or merged, a button to GitHub, and the time of the event; *delivered … late* appears past 10 minutes. GitHub text (titles, commit messages, notes, branch names) is shown as plain text: it cannot mention anyone or create links or formatting.
+
+The bot acknowledges every item right after posting it and remembers a post whose acknowledgement failed, and Discord's message nonce catches a repeated post within a few minutes, so an event gets one card. A duplicate remains possible only when a post succeeds and the bot cannot acknowledge it for longer than that window, for example across a long relay outage. An item this bot version cannot show is set aside, not lost: the relay keeps it for a newer version. Three in a row pause the feed until the next restart.
+
+Problems arrive as cards in the logs channel: the feed paused because the channel is gone or lacks permissions (the bot retries after 30 s, 1 and 2 minutes, then every 5 minutes, and resumes by itself), the relay unreachable for 30 minutes or refusing the key, a relay configuration error, relay rules this version cannot show, and deliveries the relay refused (too large, unexpected, queue full) or removed after 7 days, with the delivery IDs to redeliver from GitHub. GitHub never retries a failed delivery itself; redeliver from the webhook's **Recent Deliveries** within 3 days. The feed does not affect `/readyz`. Console lines (`github_item_posted`, `github_item_skipped`, `github_relay_unavailable`, …) carry sequence numbers, kinds, repository IDs and delivery IDs, never titles or commit messages.
+
+The relay's README, in its own project, covers its setup: the Worker's custom domain, its secrets, the Cloudflare WAF rules, and the GitHub webhooks (an organisation webhook for dvc-labs, one per personal repository, content type `application/json`, events `release`, `push`, `pull_request`, `public` and `repository`).
+
 ## Logs and data
 
 Message edit cards show the author when known, the source channel, a link, and **Before** and **After** text when available. A delete card includes the message ID and the last observed text. A deletion event doesn't tell the bot who removed the message; Discord's separate native audit entry can identify a moderator when present. Bulk deletions post one summary with up to two cached copies.
@@ -103,7 +115,7 @@ Native audit entries post typed cards, such as *Member banned*, *Role updated* o
 
 Verification state is the member's Discord role, and the panel lives in Discord message history. Welcome delivery uses a queue of 50 pending DMs, 1.5-second pacing, shutdown cancellation, and per-process join deduplication. A first member update without a cached prior state records current values explicitly as a snapshot; it is posted only when a nickname, pending screening, a boost or a timeout stands out, otherwise it is a debug console line. Native audit entries record actual administrative actions without guessing an actor for unrelated join/leave events. The bot's own verification, Bulletin, and Minecrafter role-change audit copies stay in the console to avoid duplicate Discord posts. Discord cards include identifiers, membership changes, usernames, nicknames, roles at leave and native audit reasons; console logs keep identifiers, event types and the names of changed settings, but no profile text or audit reasons. Restrict access and choose retention appropriately. See [SECURITY.md](SECURITY.md).
 
-Console logs are one JSON object per line. Operational failures (records with an error outcome or critical priority, and dropped welcome DMs) log at `warn` or `error` whatever their Discord delivery, so `LOG_LEVEL=warn` keeps them. A member's closed DMs and similar expected results stay at `info`. Errors are summarised by type and code (for example `DiscordjsError code=TokenInvalid` or `DiscordAPIError code=50013 status=403`); crashes add stack frames but never error messages. `DISCORD_TOKEN` and `HALLAI_API_KEY` are redacted from every line; a Hall key shorter than 12 characters cannot be redacted safely and triggers a startup warning. Set `LOG_FORMAT=pretty` for a readable one-line format during local development; `json` is the default for production. Card fields appear in the console `context` without Discord markup, with ISO times and `user:`, `role:` or `channel:` IDs.
+Console logs are one JSON object per line. Operational failures (records with an error outcome or critical priority, and dropped welcome DMs) log at `warn` or `error` whatever their Discord delivery, so `LOG_LEVEL=warn` keeps them. A member's closed DMs and similar expected results stay at `info`. Errors are summarised by type and code (for example `DiscordjsError code=TokenInvalid` or `DiscordAPIError code=50013 status=403`); crashes add stack frames but never error messages. `DISCORD_TOKEN`, `HALLAI_API_KEY` and `GITHUB_RELAY_KEY` are redacted from every line; a Hall key shorter than 12 characters cannot be redacted safely and triggers a startup warning. Set `LOG_FORMAT=pretty` for a readable one-line format during local development; `json` is the default for production. Card fields appear in the console `context` without Discord markup, with ISO times and `user:`, `role:` or `channel:` IDs.
 
 The startup line, `bot_starting`, lists the bot, Node and discord.js versions and the configured features, never secrets or URLs; `runtime_unsupported` warns when Node is not 26.x, and `storage_ready` reports the database's schema version and row counts. Interaction lines carry `interactionId`, `route`, `userId` and `channelId`. `interaction_slow_start` (warn) means a handler started more than 1.5 s after Discord created the interaction, `interaction_expired` (warn) that Discord no longer accepted the response, and `interaction_completed` (debug) records each interaction's duration. Gateway events are `discord_reconnecting`, `discord_resumed` (called `bot_reconnected` before 0.4.0) and `discord_connected` with `identified` or `reidentified` and `downtimeMs`. `discord_rate_limited` logs the method, bucketed route and wait, never the URL or tokens; it is at `debug` for routine pacing and `warn` for global limits or waits of 5 s or more. `discord_invalid_requests` warns after every 500 failed requests within Discord's 10-minute window, `discord_warning` forwards discord.js warnings, and with `LOG_LEVEL=debug`, `discord_debug` adds gateway diagnostics with tokens removed. Node warnings appear as `node_warning` lines instead of plain stderr text.
 

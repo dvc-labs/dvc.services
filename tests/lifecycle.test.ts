@@ -332,6 +332,11 @@ test('the startup summary names versions and features without secrets; only Node
   assert.deepEqual([fields.hallConfigured, fields.bulletinConfigured, fields.cherryConfigured, fields.explicitPanel],
     [true, true, false, false]);
   assert.equal(startupFields({ ...config, hallApiKey: undefined }).hallConfigured, false);
+  assert.equal(fields.githubFeedConfigured, false);
+  const github = startupFields({ ...config, githubChannelId: '888888888888888888', githubRelayUrl: 'https://relay.example',
+    githubRelayKey: 'startup-secret-relay-key-'.padEnd(40, 'r') });
+  assert.equal(github.githubFeedConfigured, true);
+  assert.ok(!JSON.stringify(github).includes('startup-secret') && !JSON.stringify(github).includes('relay.example'));
   assert.equal(supportedRuntime('26.12.1'), true);
   assert.equal(supportedRuntime('24.11.0'), false);
   assert.equal(supportedRuntime('27.0.0'), false);

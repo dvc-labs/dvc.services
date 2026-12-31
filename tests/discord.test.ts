@@ -3,8 +3,9 @@ import test from 'node:test';
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType, Collection, MessageFlags,
   PermissionFlagsBits, PermissionsBitField, RESTJSONErrorCodes, Routes, type Client, type Guild, type TextChannel } from 'discord.js';
 import { ApplicantIneligibleError } from '../src/cherry-creek.js';
-import { DiscordBulletinGateway, DiscordMinecrafterGateway, DiscordVerificationGateway, discordPanelRepository,
+import { DiscordBulletinGateway, DiscordMinecrafterGateway, DiscordVerificationGateway, discordFeedChannel, discordPanelRepository,
   logChannelChatCopyBlockReason, preflight } from '../src/discord.js';
+import { FeedChannelError } from '../src/github-feed.js';
 import { SetupError } from '../src/errors.js';
 import { ensureVerificationPanel } from '../src/panel.js';
 import { BULLETIN_JOIN_REASON, BULLETIN_LEAVE_REASON, BULLETIN_PANEL_BUTTON, BULLETIN_VERIFY_BUTTON,
@@ -403,4 +404,33 @@ test('Minecrafter eligibility failures say why, and membership and the role are 
   await assert.rejects(gateway.prepareAward(userId), (error: unknown) => error instanceof SetupError
     && !(error instanceof ApplicantIneligibleError) && /above the Minecrafter role/.test(error.message));
   assert.equal(reads, 7);
+});
+
+test('the GitHub channel opens only as a text channel the bot can post in, checked again on every open', async () => {
+  const me = { id: 'bot' };
+  const id = '888888888888888888';
+  const sent: unknown[] = [];
+  const channel = { id, type: ChannelType.GuildText as ChannelType,
+    permissions: new PermissionsBitField([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks]),
+    permissionsFor(subject: unknown) { return subject === me ? this.permissions : new PermissionsBitField(); },
+    send: async (payload: unknown) => { sent.push(payload); return { id: 'message', channelId: id, content: 'not returned' }; } };
+  let fetchError: unknown;
+  const members: { me: typeof me | null; fetchMe: () => Promise<typeof me> } = { me: null, fetchMe: async () => me };
+  const guild = { members, channels: { fetch: async () => { if (fetchError) throw fetchError; return channel; } } } as unknown as Guild;
+  const open = discordFeedChannel(guild, id);
+  const opened = await open();
+  assert.deepEqual([opened.id, await opened.send({ content: 'card' })], [id, { id: 'message', channelId: id }]);
+  assert.deepEqual(sent, [{ content: 'card' }]);
+  const problem = async (expected: 'wrong_type' | 'unavailable', pattern: RegExp) => {
+    await assert.rejects(open(), (error: unknown) => error instanceof FeedChannelError && error.problem === expected && pattern.test(error.message));
+  };
+  channel.permissions = new PermissionsBitField([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages]);
+  await problem('unavailable', /Embed Links/);
+  channel.type = ChannelType.GuildVoice;
+  await problem('wrong_type', /standard text channel/);
+  fetchError = Object.assign(new Error('Unknown Channel'), { code: RESTJSONErrorCodes.UnknownChannel });
+  await problem('unavailable', /does not name a channel/);
+  const outage = Object.assign(new Error('Service Unavailable'), { status: 503 });
+  fetchError = outage;
+  await assert.rejects(open(), error => error === outage);
 });

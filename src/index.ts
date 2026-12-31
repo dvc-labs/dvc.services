@@ -5,10 +5,12 @@ import { BulletinService } from './bulletin.js';
 import { CherryCreek } from './cherry-creek.js';
 import { syncCommands } from './commands.js';
 import { clientOptions, gatewayFailureHint } from './client-options.js';
-import { configSecrets, loadConfig, type Config } from './config.js';
-import { DiscordMinecrafterGateway, discordPanelRepository, logChannelChatCopyBlockReason, preflight } from './discord.js';
+import { configSecrets, githubFeedSetup, loadConfig, type Config } from './config.js';
+import { DiscordMinecrafterGateway, discordFeedChannel, discordPanelRepository, logChannelChatCopyBlockReason, preflight } from './discord.js';
 import { SetupError } from './errors.js';
 import { HallClient } from './hall.js';
+import { GitHubFeed, type GitHubFeedStatus } from './github-feed.js';
+import { RelayClient } from './github-relay.js';
 import { createHealthServer } from './health.js';
 import { Blocker, cherrySetupProblem, gatewayReady, InFlight, loggingGapEvent, observeGateway, observeProcess, Readiness,
   runShutdown, SHUTDOWN_INTERACTION_WAIT_MS, startupFields, storageUnavailableEvent, supportedRuntime, VerificationPanelWatch,
@@ -32,7 +34,7 @@ catch (error) {
   process.exit(1);
 }
 
-const logger = new Logger(config.logLevel, [config.token, config.hallApiKey], { format: config.logFormat });
+const logger = new Logger(config.logLevel, [config.token, config.hallApiKey, config.githubRelayKey], { format: config.logFormat });
 const hall = config.hallWorkerUrl && config.hallApiKey ? new HallClient(config.hallWorkerUrl, config.hallApiKey) : undefined;
 const audit = new AuditLog(logger);
 const client = new Client({
@@ -46,6 +48,7 @@ let state: BotState | undefined;
 let verification: VerificationService | undefined;
 let bulletin: BulletinService | undefined;
 let cherry: CherryCreek | undefined;
+let githubFeed: GitHubFeed | undefined;
 let refreshPanel: (() => Promise<VerificationPanelResult>) | undefined;
 const activity = new GuildActivity({ config, audit, isReady: () => operational && !stopping });
 const messages = new MessageActivity({ config, audit, isReady: () => operational && !stopping });
@@ -62,9 +65,13 @@ const blocker = new Blocker(logger, {
     operational = false;
     readiness.set('parked', true);
     activity.stop();
-    // As in shutdown: running handlers may still reply and record their cards before the token goes away.
-    const pending = await handlers.settle(SHUTDOWN_INTERACTION_WAIT_MS);
+    githubFeed?.stop();
+    // As in shutdown: running handlers may still reply and record their cards before the token goes away, and a
+    // GitHub post under way may finish and be acknowledged.
+    const [pending, feedPending] = await Promise.all([handlers.settle(SHUTDOWN_INTERACTION_WAIT_MS),
+      githubFeed?.settle(SHUTDOWN_INTERACTION_WAIT_MS) ?? 0]);
     if (pending) logger.write('warn', 'park_interactions_abandoned', { pending, waitedMs: SHUTDOWN_INTERACTION_WAIT_MS });
+    if (feedPending) logger.write('warn', 'park_github_post_abandoned', { waitedMs: SHUTDOWN_INTERACTION_WAIT_MS });
     try { await activity.flush(); await audit.flush(); }
     finally { audit.detach(); await client.destroy(); }
   },
@@ -85,15 +92,19 @@ async function shutdown(reason: string, code: number): Promise<void> {
   readiness.set('stopping', true);
   blocker.cancel();
   activity.stop();
+  githubFeed?.stop();
   // Aborts Hall requests, so /ask handlers finish quickly and can still reply.
   hall?.close();
   await runShutdown(logger, { reason, code, exit: exitCode => process.exit(exitCode), steps: [
     ['announce', () => audit.record({ event: 'bot_stopping', title: 'dvc.services stopping', outcome: reason,
       priority: 'critical', level: code === 0 ? 'info' : 'warn', consoleFields: { pendingLogCards: audit.pending } })],
     // Before the flushes: a finishing handler may still record a log card.
+    // A GitHub post under way settles alongside, within the same wait.
     ['interactions', async () => {
-      const pending = await handlers.settle(SHUTDOWN_INTERACTION_WAIT_MS);
+      const [pending, feedPending] = await Promise.all([handlers.settle(SHUTDOWN_INTERACTION_WAIT_MS),
+        githubFeed?.settle(SHUTDOWN_INTERACTION_WAIT_MS) ?? 0]);
       if (pending) logger.write('warn', 'shutdown_interactions_abandoned', { pending, waitedMs: SHUTDOWN_INTERACTION_WAIT_MS });
+      if (feedPending) logger.write('warn', 'shutdown_github_post_abandoned', { waitedMs: SHUTDOWN_INTERACTION_WAIT_MS });
     }],
     ['activity_flush', () => activity.flush()],
     ['logcard_flush', () => audit.flush()],
@@ -175,6 +186,16 @@ async function initialise(readyClient: Client<true>): Promise<void> {
       }
     }
   }
+  let githubStatus: GitHubFeedStatus | 'incomplete' | 'off' = githubFeedSetup(config) === 'incomplete' ? 'incomplete' : 'off';
+  const { githubChannelId, githubRelayUrl, githubRelayKey } = config;
+  if (githubChannelId && githubRelayUrl && githubRelayKey) {
+    // A channel problem disables or pauses only the feed; the rest of the bot starts as usual.
+    githubFeed = new GitHubFeed({ relay: new RelayClient(githubRelayUrl, githubRelayKey),
+      openChannel: discordFeedChannel(resources.guild, githubChannelId), audit, logger, pollMs: config.githubPollSeconds * 1_000 });
+    githubStatus = await githubFeed.prepare();
+    // A park or stop during prepare() ran before this feed existed, so stop its probes here.
+    if (halted()) { githubFeed.stop(); return; }
+  }
   const repository = discordPanelRepository(resources.verificationChannel, config);
   let panelTask: Promise<VerificationPanelResult> | undefined;
   refreshPanel = () => {
@@ -206,17 +227,19 @@ async function initialise(readyClient: Client<true>): Promise<void> {
     void cherry.indexOpenRequests(() => operational && !halted())
       .catch(error => logger.write('warn', 'cherry_index_failed', { error: errorSummary(error) }));
   }
+  githubFeed?.start(() => operational && !halted());
   audit.record({ event: 'bot_online', title: 'dvc.services online', outcome: 'ready', priority: 'critical', level: 'info',
     detail: `v${VERSION} is ready in dvc.labs. Verification, member lookups, welcome DMs, and server activity logs are available.`
       + (bulletin ? ' Bulletin preferences are enabled.' : '') + (hall ? ' /ask is configured.' : '')
-      + (cherry ? ' Cherry Creek whitelist requests are enabled.' : ''),
+      + (cherry ? ' Cherry Creek whitelist requests are enabled.' : '')
+      + (githubStatus === 'enabled' ? ' GitHub events are posted in the GitHub channel.' : ''),
     fields: [{ name: 'Guild members', value: String(resources.guild.memberCount) },
       { name: 'Server boosts', value: resources.guild.premiumSubscriptionCount === null ? 'Not reported'
         : String(resources.guild.premiumSubscriptionCount) },
       { name: 'Boost level', value: String(resources.guild.premiumTier) }],
     consoleFields: { startupMs: Math.round(performance.now()),
       bulletin: bulletin ? 'enabled' : 'off', hall: hall ? 'enabled' : config.hallWorkerUrl || config.hallApiKey ? 'incomplete' : 'off',
-      cherry: cherryStatus, chatCopies: !config.messageLogContent ? 'disabled' : chatCopyBlockReason() ? 'hidden' : 'copied',
+      cherry: cherryStatus, githubFeed: githubStatus, chatCopies: !config.messageLogContent ? 'disabled' : chatCopyBlockReason() ? 'hidden' : 'copied',
       commands: changed.length ? 'updated' : 'unchanged', panel: panel.created ? 'created' : 'reused',
       storage: state ? 'ok' : 'unavailable' } });
 }
@@ -305,6 +328,10 @@ logger.write('info', 'bot_starting', startupFields(config));
 if (config.hallApiKey && config.hallApiKey.length < MIN_REDACTED_SECRET_LENGTH) {
   logger.write('warn', 'hall_key_not_redacted', { detail: `HALLAI_API_KEY is shorter than ${MIN_REDACTED_SECRET_LENGTH} `
     + 'characters, so console logs cannot redact it safely. Use a longer key in the Worker and here.' });
+}
+if (githubFeedSetup(config) === 'incomplete') {
+  logger.write('warn', 'github_feed_setup_incomplete', {
+    detail: 'Set GITHUB_CHANNEL_ID, GITHUB_RELAY_URL and GITHUB_RELAY_KEY to enable the GitHub feed.' });
 }
 if (!hall && (config.hallWorkerUrl || config.hallApiKey)) {
   logger.write('warn', 'hall_setup_incomplete', { detail: `Set ${config.hallWorkerUrl ? 'HALLAI_API_KEY' : 'WORKER_URL'} to enable /ask.` });
