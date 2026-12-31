@@ -1,6 +1,6 @@
 # Contributing to dvc.services
 
-Small, focused improvements are welcome. Open an issue to discuss larger features before spending time on them. For vulnerabilities, follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
+Small, focused improvements are welcome. Open an issue with the bug report or feature request form to discuss larger features before spending time on them. For vulnerabilities, follow [SECURITY.md](SECURITY.md) instead of opening a public issue. Everyone taking part follows the [code of conduct](CODE_OF_CONDUCT.md).
 
 ## Development setup
 
