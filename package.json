@@ -1,6 +1,6 @@
 {
   "name": "dvc.services",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "description": "Verification and server utilities for the dvc.labs Discord community.",
   "type": "module",

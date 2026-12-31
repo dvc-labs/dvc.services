@@ -1,0 +1,93 @@
+{
+  "version": 1,
+  "epoch": "k3j9x2",
+  "items": [
+    {
+      "seq": 41,
+      "delivery": "8a1f0c3e-6f3b-4d8a-9b4f-2a7e5c1d9e10",
+      "hookId": "123456789",
+      "receivedAt": 1767189000000,
+      "occurredAt": 1767188990000,
+      "notBefore": 1767189000000,
+      "kind": "release.published",
+      "repo": { "id": 1296269, "fullName": "dvc-labs/turfer", "url": "https://github.com/dvc-labs/turfer" },
+      "actor": { "login": "octocat", "url": "https://github.com/octocat", "avatarUrl": "https://avatars.githubusercontent.com/u/583231?v=4", "bot": false },
+      "data": {
+        "tag": "v2.4.0",
+        "name": "Turfer 2.4",
+        "url": "https://github.com/dvc-labs/turfer/releases/tag/v2.4.0",
+        "prerelease": false,
+        "notes": "Faster map tiles and a new export button."
+      }
+    },
+    {
+      "seq": 42,
+      "delivery": "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9",
+      "hookId": "123456789",
+      "receivedAt": 1767189060000,
+      "occurredAt": null,
+      "notBefore": 1767189060000,
+      "kind": "push.default",
+      "repo": { "id": 1296269, "fullName": "dvc-labs/turfer", "url": "https://github.com/dvc-labs/turfer" },
+      "actor": { "login": "octocat", "url": "https://github.com/octocat", "avatarUrl": "https://avatars.githubusercontent.com/u/583231?v=4", "bot": false },
+      "data": {
+        "branch": "main",
+        "compareUrl": "https://github.com/dvc-labs/turfer/compare/0123456789ab...abcdef012345",
+        "forced": false,
+        "commitCount": 7,
+        "commits": [
+          { "sha": "a1b2c3d", "url": "https://github.com/dvc-labs/turfer/commit/a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e", "title": "Fix the tile cache" },
+          { "sha": "b2c3d4e", "url": "https://github.com/dvc-labs/turfer/commit/b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f", "title": "Add an export button" }
+        ]
+      }
+    },
+    {
+      "seq": 43,
+      "delivery": "2c3d4e5f-6071-4829-93a4-b5c6d7e8f9a0",
+      "hookId": null,
+      "receivedAt": 1767189120000,
+      "occurredAt": 1767189110000,
+      "notBefore": 1767189120000,
+      "kind": "pull_request.merged",
+      "repo": { "id": 700000001, "fullName": "dvc-labs/dvc.services", "url": "https://github.com/dvc-labs/dvc.services" },
+      "actor": { "login": "octocat", "url": "https://github.com/octocat", "avatarUrl": null, "bot": false },
+      "data": {
+        "number": 23,
+        "title": "Post GitHub events in Discord",
+        "url": "https://github.com/dvc-labs/dvc.services/pull/23",
+        "baseBranch": "main",
+        "author": { "login": "hubot", "url": "https://github.com/hubot", "bot": false }
+      }
+    },
+    {
+      "seq": 44,
+      "delivery": "3d4e5f60-7182-493a-a4b5-c6d7e8f9a0b1",
+      "hookId": "987654321",
+      "receivedAt": 1767189180000,
+      "occurredAt": null,
+      "notBefore": 1767189780000,
+      "kind": "repository.public",
+      "repo": { "id": 700000002, "fullName": "dvc-labs/optimon", "url": "https://github.com/dvc-labs/optimon" },
+      "actor": { "login": "octocat", "url": "https://github.com/octocat", "avatarUrl": "https://avatars.githubusercontent.com/u/583231?v=4", "bot": false },
+      "data": { "description": "Monitoring for the Optiplex, with a Discord bot." }
+    }
+  ],
+  "pending": 4,
+  "held": {},
+  "alerts": [
+    {
+      "id": 7,
+      "kind": "too_large",
+      "total": 3,
+      "acked": 2,
+      "firstAt": 1767189000000,
+      "lastAt": 1767189500000,
+      "recent": [
+        { "n": 2, "delivery": "4e5f6071-8293-4a4b-b5c6-d7e8f9a0b1c2", "hookId": "123456789", "event": "push" },
+        { "n": 3, "delivery": "5f607182-93a4-4b5c-86d7-e8f9a0b1c2d3", "hookId": "123456789", "event": "push" }
+      ]
+    }
+  ],
+  "configError": null,
+  "lastVerifiedAt": 1767189180000
+}
